@@ -155,11 +155,11 @@ func TestProxyCRUDAndViews(t *testing.T) {
 	doReq(t, mux, "POST", "/proxies", `{"name":"x","url":"http://h"}`, false, 401)
 }
 
-const userProxyList = "socks5://45.74.31.41:6461\n" +
-	"http://8.211.195.173:4145\n" +
-	"socks4://183.106.215.208:1080\n" +
-	"socks5://98.178.72.21:10919\n" +
-	"https://93.115.174.1:1080\n"
+const userProxyList = "socks5://10.1.0.1:6461\n" +
+	"http://10.1.0.2:4145\n" +
+	"socks4://10.1.0.3:1080\n" +
+	"socks5://10.1.0.4:10919\n" +
+	"https://10.1.0.5:1080\n"
 
 func TestBulkCreateProxies(t *testing.T) {
 	_, st, mux := newTestAdmin(t)
@@ -213,13 +213,13 @@ func TestBulkCreateProxies(t *testing.T) {
 		"\n" +
 		"ftp://bad.example:21\n" +
 		"not a url\n" +
-		"socks5://45.74.31.41:6461\n"
+		"socks5://10.1.0.1:6461\n"
 	rec = doReq(t, mux, "POST", "/proxies/bulk", `{"urls":`+strconv.Quote(mixed)+`}`, true, 200)
 	json.Unmarshal(rec.Body.Bytes(), &res)
 	if len(res.Created) != 1 || res.Created[0].Name != "socks5-10.0.0.1:1080" {
 		t.Fatalf("mixed import created=%+v", res.Created)
 	}
-	if len(res.Duplicates) != 1 || res.Duplicates[0] != "socks5://45.74.31.41:6461" {
+	if len(res.Duplicates) != 1 || res.Duplicates[0] != "socks5://10.1.0.1:6461" {
 		t.Fatalf("mixed import duplicates=%v", res.Duplicates)
 	}
 	if len(res.Failed) != 2 {
@@ -231,16 +231,16 @@ func TestBulkCreateProxies(t *testing.T) {
 
 	// same address, different credentials: imported with a name suffix
 	rec = doReq(t, mux, "POST", "/proxies/bulk",
-		`{"urls":"socks5://user:pass@45.74.31.41:6461"}`, true, 200)
+		`{"urls":"socks5://user:pass@10.1.0.1:6461"}`, true, 200)
 	json.Unmarshal(rec.Body.Bytes(), &res)
-	if len(res.Created) != 1 || res.Created[0].Name != "socks5-45.74.31.41:6461-2" {
+	if len(res.Created) != 1 || res.Created[0].Name != "socks5-10.1.0.1:6461-2" {
 		t.Fatalf("same-address import must use a name suffix, got %+v", res.Created)
 	}
 
 	// the imported socks4 row is fully functional in the registry
 	rows, _ = st.ListProxies()
 	for _, p := range rows {
-		if p.Scheme == "socks4" && p.Host != "183.106.215.208:1080" {
+		if p.Scheme == "socks4" && p.Host != "10.1.0.3:1080" {
 			t.Fatalf("socks4 row malformed: %+v", p)
 		}
 	}

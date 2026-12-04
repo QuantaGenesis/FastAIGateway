@@ -103,7 +103,7 @@ Semantics, chosen for paste-a-list ergonomics:
   and inserted independently; one bad line never blocks the rest. The
   response reports `created`, `duplicates`, and `failed` (with physical line
   numbers so the operator can find them in the pasted text).
-- **Names are generated** as `scheme-address` (`socks5-45.74.31.41:6461`);
+- **Names are generated** as `scheme-address` (`socks5-10.0.0.5:1080`);
   the same address with different credentials imports with a `-2`, `-3`
   suffix. Named edits stay possible per row afterwards.
 - **Duplicates are exact-URL matches** against the registry (decrypted for

@@ -1220,7 +1220,7 @@
         const err = FG.formError();
         const report = h("div");
         const text = h("textarea", { class: "textarea mono", style: { minHeight: "170px" }, placeholder:
-          "socks5://45.74.31.41:6461\nhttp://8.211.195.173:4145\nsocks4://183.106.215.208:1080\nsocks5://98.178.72.21:10919\nhttps://93.115.174.1:1080" });
+          "http://host:8080\nhttps://host:443\nsocks5://host:1080\nsocks4://host:1080\nsocks5://user:pass@host:1080" });
         const skipTLS = h("input", { type: "checkbox" });
         const submit = h("button", { class: "btn primary", type: "button" }, FG.icons.plus(), " Import");
         const done = h("button", { class: "btn", type: "button", onclick: () => { modal.close(); load(); } }, "Done");
