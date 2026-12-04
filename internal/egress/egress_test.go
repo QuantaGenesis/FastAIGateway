@@ -1,6 +1,8 @@
 package egress
 
 import (
+	"crypto/tls"
+	"net/http"
 	"net/url"
 	"testing"
 )
@@ -68,7 +70,30 @@ func TestClientRejectsUnsupportedScheme(t *testing.T) {
 	if err == nil || u != nil {
 		t.Fatal("socks4 must be rejected by Parse")
 	}
-	if _, err := Client(&url.URL{Scheme: "socks4", Host: "x:1"}); err == nil {
+	if _, err := Client(&url.URL{Scheme: "socks4", Host: "x:1"}, false); err == nil {
 		t.Fatal("Client must reject an unsupported scheme")
+	}
+}
+
+func TestClientInsecureFlag(t *testing.T) {
+	u, _ := Parse("socks5://127.0.0.1:1080")
+	secure, err := Client(u, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	insecure, err := Client(u, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := secure.Transport.(*http.Transport)
+	it := insecure.Transport.(*http.Transport)
+	if st.TLSClientConfig.InsecureSkipVerify {
+		t.Fatal("secure client must verify certificates")
+	}
+	if !it.TLSClientConfig.InsecureSkipVerify {
+		t.Fatal("insecure client must skip verification")
+	}
+	if st.TLSClientConfig.MinVersion != tls.VersionTLS12 || it.TLSClientConfig.MinVersion != tls.VersionTLS12 {
+		t.Fatal("TLS 1.2 minimum must be preserved either way")
 	}
 }

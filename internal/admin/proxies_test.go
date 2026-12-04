@@ -60,13 +60,16 @@ func TestProxyCRUDAndViews(t *testing.T) {
 	doReq(t, mux, "POST", "/proxies", `{"name":"x"}`, true, 400)
 
 	created := doReq(t, mux, "POST", "/proxies",
-		`{"name":"eu-egress","url":"socks5://u:secret@10.0.0.5:1080"}`, true, 200)
+		`{"name":"eu-egress","url":"socks5://u:secret@10.0.0.5:1080","skip_tls_verify":true}`, true, 200)
 	var p store.Proxy
 	if json.Unmarshal(created.Body.Bytes(), &p) != nil {
 		t.Fatal("create must return proxy JSON")
 	}
 	if p.Scheme != "socks5" || p.Host != "10.0.0.5:1080" || p.URLEncrypted != nil || p.ID == 0 {
 		t.Fatalf("unexpected proxy view: %+v", p)
+	}
+	if !p.SkipTLSVerify {
+		t.Fatal("skip_tls_verify must round-trip on create")
 	}
 	if strings.Contains(created.Body.String(), "secret") || strings.Contains(created.Body.String(), "u:") {
 		t.Fatal("create response leaked credentials")
@@ -100,6 +103,24 @@ func TestProxyCRUDAndViews(t *testing.T) {
 	}
 	if raw, _ := aDecrypt(t, rows[0].URLEncrypted); raw != "socks5://u:secret@10.0.0.5:1080" {
 		t.Fatal("update without url must keep the stored secret")
+	}
+	if !rows[0].SkipTLSVerify {
+		t.Fatal("update without skip_tls_verify must keep the stored flag")
+	}
+	// toggling the flag without the URL also keeps the secret
+	doReq(t, mux, "PUT", "/proxies/"+strconv.FormatInt(p.ID, 10),
+		`{"skip_tls_verify":false}`, true, 200)
+	rows, _ = st.ListProxies()
+	if rows[0].SkipTLSVerify {
+		t.Fatal("skip flag update did not apply")
+	}
+	if raw, _ := aDecrypt(t, rows[0].URLEncrypted); raw != "socks5://u:secret@10.0.0.5:1080" {
+		t.Fatal("skip flag update must keep the stored secret")
+	}
+	// the flag is visible in list views
+	listed = doReq(t, mux, "GET", "/proxies", "", true, 200).Body.String()
+	if !strings.Contains(listed, `"skip_tls_verify":false`) {
+		t.Fatalf("list view must include the flag: %s", listed)
 	}
 	// a bad replacement URL is rejected and changes nothing
 	doReq(t, mux, "PUT", "/proxies/"+strconv.FormatInt(p.ID, 10),

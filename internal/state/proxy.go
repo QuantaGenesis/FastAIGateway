@@ -15,16 +15,18 @@ import (
 
 // Proxy is one egress proxy in the snapshot. URL is decrypted at build time
 // and never leaves the process; Client is shared by every provider whose
-// pool includes this proxy.
+// pool includes this proxy. SkipTLSVerify is carried for admin views; the
+// flag itself is already baked into Client at build time.
 type Proxy struct {
-	ID      int64
-	Name    string
-	Scheme  string
-	Host    string // credential-free host:port for display
-	URL     string // decrypted; never serialized
-	Enabled bool
-	Breaker *ProxyBreaker // shared across rebuilds
-	Client  *http.Client
+	ID            int64
+	Name          string
+	Scheme        string
+	Host          string // credential-free host:port for display
+	URL           string // decrypted; never serialized
+	SkipTLSVerify bool
+	Enabled       bool
+	Breaker       *ProxyBreaker // shared across rebuilds
+	Client        *http.Client
 }
 
 // ProxyBreaker tracks proxy liveness from observed connect failures. Only
@@ -145,30 +147,32 @@ func (p *Provider) PickClient(nowMS int64) (*http.Client, *Proxy) {
 	return px.Client, px
 }
 
-// proxyClientEntry caches the http.Client built for one proxy id; url is the
-// decrypted URL the client was built from, so editing a proxy's URL rebuilds
-// its client (and drops the old idle connections).
+// proxyClientEntry caches the http.Client built for one proxy id; url and
+// insecure are the configuration the client was built from, so editing
+// either rebuilds it (dropping the old idle connections).
 type proxyClientEntry struct {
-	url    string
-	client *http.Client
+	url      string
+	insecure bool
+	client   *http.Client
 }
 
 // proxyClientLocked returns the cached client for proxy id, building it when
-// absent or when the stored URL changed (the old client's idle connections
-// are dropped so no stale tunnel outlives the edit). Callers must hold m.mu.
-func (m *Manager) proxyClientLocked(id int64, u *url.URL) *http.Client {
+// absent or when the stored URL or TLS mode changed (the old client's idle
+// connections are dropped so no stale tunnel outlives the edit). Callers
+// must hold m.mu.
+func (m *Manager) proxyClientLocked(id int64, u *url.URL, insecure bool) *http.Client {
 	raw := u.String()
-	if e, ok := m.proxyClients[id]; ok && e.url == raw {
+	if e, ok := m.proxyClients[id]; ok && e.url == raw && e.insecure == insecure {
 		return e.client
 	}
-	client, err := egress.Client(u)
+	client, err := egress.Client(u, insecure)
 	if err != nil {
 		return nil // unreachable: Build validates the URL before caching
 	}
 	if old, ok := m.proxyClients[id]; ok {
 		old.client.CloseIdleConnections()
 	}
-	m.proxyClients[id] = proxyClientEntry{url: raw, client: client}
+	m.proxyClients[id] = proxyClientEntry{url: raw, insecure: insecure, client: client}
 	return client
 }
 

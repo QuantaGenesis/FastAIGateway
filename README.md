@@ -44,7 +44,9 @@ more to its **Egress proxy pool**. Every upstream call for that provider
 
 Proxy credentials are sealed with the gateway master key and are never
 shown again after creation; edits can keep the stored URL. Use **Check** on
-a proxy to verify the tunnel with one request.
+a proxy to verify the tunnel with one request. If the proxy intercepts TLS
+and re-presents the target with its own certificate (the `curl -k` case),
+enable **Skip TLS verification** on that proxy only.
 
 ## Releases
 

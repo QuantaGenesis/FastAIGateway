@@ -82,6 +82,27 @@ ALTER TABLE providers ADD COLUMN proxy_ids TEXT NOT NULL DEFAULT '[]';
   way, but the two spellings are kept distinct so operators can port existing
   curl/new-api configuration verbatim.
 
+### TLS interception: skip_tls_verify
+
+Some proxies (corporate MITM boxes, traffic filters) terminate TLS and
+re-present the target's hostname with their own certificate. The gateway's
+end-to-end verification then fails with `tls: failed to verify certificate`
+— the same situation `curl -k` exists for. Each proxy therefore carries a
+`skip_tls_verify` flag (default off):
+
+- it sets `InsecureSkipVerify` on that proxy's transport only; the direct
+  path and all other proxies are untouched;
+- toggling it rebuilds the cached client for that proxy (the cache entry is
+  keyed by URL **and** TLS mode);
+- the admin check endpoint and the hot path use the same client, so both
+  honor the flag.
+
+Security meaning: with the flag set, the TLS channel through that proxy is
+unauthenticated — anything that can intercept the tunnel can impersonate the
+upstream and read the provider API key. It is an explicit per-proxy trust
+decision, surfaced as a visible "TLS skip" badge in the UI. Equivalent to
+new-api's global `TLSInsecureSkipVerify`, but scoped per proxy.
+
 ## 4. Snapshot and routing
 
 `state.Proxy` joins the immutable snapshot:

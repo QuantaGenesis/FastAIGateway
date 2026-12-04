@@ -84,14 +84,26 @@ var forwardDialer = &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.
 
 // Client builds an http.Client whose egress goes through the proxy u, with
 // the same transport tuning as the direct-path client in internal/state.
-func Client(u *url.URL) (*http.Client, error) {
+//
+// insecure skips certificate verification for every TLS handshake this
+// transport performs — both to an https proxy and, through the tunnel, to
+// the target. That is what a TLS-intercepting (MITM) proxy needs: it
+// re-presents the target's hostname with its own certificate, which can
+// never validate against public roots. The caller must treat the flag as
+// a deliberate trust decision: with it, anything able to intercept the
+// tunnel can impersonate the upstream and read the provider API key.
+func Client(u *url.URL, insecure bool) (*http.Client, error) {
+	tlsConf := &tls.Config{MinVersion: tls.VersionTLS12}
+	if insecure {
+		tlsConf.InsecureSkipVerify = true // opt-in per proxy, see doc above
+	}
 	t := &http.Transport{
 		MaxIdleConns:        200,
 		MaxIdleConnsPerHost: 100,
 		IdleConnTimeout:     90 * time.Second,
 		TLSHandshakeTimeout: 10 * time.Second,
 		ForceAttemptHTTP2:   true,
-		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
+		TLSClientConfig:     tlsConf,
 		DialContext:         forwardDialer.DialContext,
 	}
 	switch u.Scheme {

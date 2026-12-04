@@ -27,7 +27,7 @@ func TestV2ConfigDefaultsAndReopen(t *testing.T) {
 	if err = s.CreateEndpointKey(&legacy); err != nil {
 		t.Fatal(err)
 	}
-	for _, q := range []string{"ALTER TABLE endpoint_keys DROP COLUMN key_encrypted", "ALTER TABLE providers DROP COLUMN max_inflight", "ALTER TABLE providers DROP COLUMN proxy_ids", "ALTER TABLE combo_steps DROP COLUMN key_policy", "ALTER TABLE combo_steps DROP COLUMN tier"} {
+	for _, q := range []string{"ALTER TABLE endpoint_keys DROP COLUMN key_encrypted", "ALTER TABLE providers DROP COLUMN max_inflight", "ALTER TABLE providers DROP COLUMN proxy_ids", "ALTER TABLE proxies DROP COLUMN skip_tls_verify", "ALTER TABLE combo_steps DROP COLUMN key_policy", "ALTER TABLE combo_steps DROP COLUMN tier"} {
 		if _, err = s.db.Exec(q); err != nil {
 			t.Fatal(err)
 		}
@@ -38,16 +38,17 @@ func TestV2ConfigDefaultsAndReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	// proxy registry survives reopen and round-trips secrets
+	// proxy registry survives reopen and round-trips secrets; the
+	// skip_tls_verify column is re-added by migration with its default
 	px := Proxy{Name: "egress", Scheme: "socks5", Host: "127.0.0.1:1080", URLEncrypted: []byte("socks5://127.0.0.1:1080"), Enabled: true}
 	if err = s.CreateProxy(&px); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.UpdateProxy(&Proxy{ID: px.ID, Name: "egress2", Enabled: false}); err != nil {
+	if err = s.UpdateProxy(&Proxy{ID: px.ID, Name: "egress2", SkipTLSVerify: true, Enabled: false}); err != nil {
 		t.Fatal(err)
 	}
 	pxs, err := s.ListProxies()
-	if err != nil || len(pxs) != 1 || pxs[0].Name != "egress2" || pxs[0].Enabled || string(pxs[0].URLEncrypted) != "socks5://127.0.0.1:1080" {
+	if err != nil || len(pxs) != 1 || pxs[0].Name != "egress2" || pxs[0].Enabled || !pxs[0].SkipTLSVerify || string(pxs[0].URLEncrypted) != "socks5://127.0.0.1:1080" {
 		t.Fatalf("proxies %+v %v", pxs, err)
 	}
 	keys, err := s.ListEndpointKeys()

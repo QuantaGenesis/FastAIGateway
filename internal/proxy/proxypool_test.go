@@ -5,6 +5,7 @@ package proxy
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -52,6 +53,18 @@ func (h *harness) setProviderProxies(p *store.Provider, ids ...int64) {
 		}
 	}
 	h.t.Fatalf("provider %d not found", p.ID)
+}
+
+// updateProxy flips the per-proxy TLS-verification skip without resending
+// the URL (the keep-secret edit path).
+func (h *harness) updateProxy(p *store.Proxy, skipTLS bool) {
+	upd := store.Proxy{ID: p.ID, Name: p.Name, SkipTLSVerify: skipTLS, Enabled: true}
+	if err := h.st.UpdateProxy(&upd); err != nil {
+		h.t.Fatal(err)
+	}
+	if err := h.rebuild(); err != nil {
+		h.t.Fatal(err)
+	}
 }
 
 // plainClient forwards without honoring proxy environment variables.
@@ -424,6 +437,55 @@ func TestDeadProxySkippedAfterCooldownAcrossRequests(t *testing.T) {
 	}
 	if st := h.mgr.ProxyState(dead.ID); st.CooldownRemainMS == 0 {
 		t.Fatal("the dead proxy must still be cooled")
+	}
+}
+
+// TestSelfSignedTLSThroughProxy reproduces a TLS-intercepting proxy (the
+// curl -k case): the certificate seen through the socks tunnel is not
+// issued for the target by a known authority, so strict verification fails
+// with the same class of x509 error. The per-proxy skip flag is the curl -k
+// equivalent and must make the tunnel usable without touching the URL.
+func TestSelfSignedTLSThroughProxy(t *testing.T) {
+	h := newHarness(t)
+	up := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct{ Model string }
+		json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"id":"x","object":"chat.completion","model":%q,`+
+			`"choices":[{"index":0,"message":{"role":"assistant","content":"tls ok"},"finish_reason":"stop"}],`+
+			`"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`, body.Model)
+	}))
+	t.Cleanup(up.Close)
+	s5 := startSOCKS5(t, "", "")
+	p := h.addProvider("tlsprov", up.URL, "openai", "k1")
+	m := h.addModel("um", p.ID)
+	h.addCombo("c", "svc", "failover", store.ComboStep{ProviderID: p.ID, ModelID: m.ID})
+	proxy := h.addProxy("mitm", "socks5://"+s5.addr())
+	h.setProviderProxies(p, proxy.ID)
+	key := h.addEndpoint("e", 0, 0, 0)
+	gs := h.serve()
+
+	// strict verification: the self-signed certificate fails the handshake
+	resp, body := h.post(gs, "/v1/chat/completions", key,
+		`{"model":"svc","messages":[{"role":"user","content":"hi"}]}`)
+	if resp.StatusCode != 502 || !strings.Contains(body, "tls: failed to verify certificate") {
+		t.Fatalf("expected a TLS verification failure, got %d: %s", resp.StatusCode, body)
+	}
+
+	// flip the per-proxy skip flag; same tunnel, certificate accepted
+	h.updateProxy(proxy, true)
+	resp, body = h.post(gs, "/v1/chat/completions", key,
+		`{"model":"svc","messages":[{"role":"user","content":"hi"}]}`)
+	if resp.StatusCode != 200 || !strings.Contains(body, "tls ok") {
+		t.Fatalf("skip_tls_verify must accept the tunnel certificate, got %d: %s", resp.StatusCode, body)
+	}
+
+	// and back to strict: the rebuilt client verifies again
+	h.updateProxy(proxy, false)
+	resp, body = h.post(gs, "/v1/chat/completions", key,
+		`{"model":"svc","messages":[{"role":"user","content":"hi"}]}`)
+	if resp.StatusCode == 200 || !strings.Contains(body, "tls: failed to verify certificate") {
+		t.Fatalf("re-enabling verification must fail the certificate again, got %d: %s", resp.StatusCode, body)
 	}
 }
 

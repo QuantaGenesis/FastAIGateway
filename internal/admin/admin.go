@@ -699,6 +699,7 @@ type proxyView struct {
 	Name             string   `json:"name"`
 	Scheme           string   `json:"scheme"`
 	Host             string   `json:"host"`
+	SkipTLSVerify    bool     `json:"skip_tls_verify"`
 	Enabled          bool     `json:"enabled"`
 	CreatedAt        int64    `json:"created_at"`
 	Calls            int64    `json:"calls"`
@@ -730,7 +731,7 @@ func (a *Admin) handleListProxies(w http.ResponseWriter, r *http.Request) {
 	for _, row := range rows {
 		st := a.Mgr.ProxyState(row.ID)
 		v := proxyView{ID: row.ID, Name: row.Name, Scheme: row.Scheme, Host: row.Host,
-			Enabled: row.Enabled, CreatedAt: row.CreatedAt,
+			SkipTLSVerify: row.SkipTLSVerify, Enabled: row.Enabled, CreatedAt: row.CreatedAt,
 			Calls: st.Calls, Errors: st.Errors, CooldownRemainMS: st.CooldownRemainMS,
 			UsedBy: usedBy[row.ID]}
 		if v.UsedBy == nil {
@@ -743,9 +744,10 @@ func (a *Admin) handleListProxies(w http.ResponseWriter, r *http.Request) {
 
 func (a *Admin) handleCreateProxy(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name    string `json:"name"`
-		URL     string `json:"url"`
-		Enabled *bool  `json:"enabled"`
+		Name          string `json:"name"`
+		URL           string `json:"url"`
+		SkipTLSVerify *bool  `json:"skip_tls_verify"`
+		Enabled       *bool  `json:"enabled"`
 	}
 	if !jsonBody(w, r, &req) {
 		return
@@ -765,7 +767,8 @@ func (a *Admin) handleCreateProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := &store.Proxy{Name: req.Name, Scheme: u.Scheme, Host: u.Host,
-		URLEncrypted: enc, Enabled: req.Enabled == nil || *req.Enabled}
+		SkipTLSVerify: req.SkipTLSVerify != nil && *req.SkipTLSVerify,
+		URLEncrypted:  enc, Enabled: req.Enabled == nil || *req.Enabled}
 	if err := a.St.CreateProxy(p); err != nil {
 		errJSON(w, err)
 		return
@@ -784,9 +787,10 @@ func (a *Admin) handleUpdateProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name    *string `json:"name"`
-		URL     *string `json:"url"`
-		Enabled *bool   `json:"enabled"`
+		Name          *string `json:"name"`
+		URL           *string `json:"url"`
+		SkipTLSVerify *bool   `json:"skip_tls_verify"`
+		Enabled       *bool   `json:"enabled"`
 	}
 	if !jsonBody(w, r, &req) {
 		return
@@ -809,13 +813,16 @@ func (a *Admin) handleUpdateProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	// omitted fields keep their stored values; a nil URLEncrypted tells the
 	// store to keep the sealed secret
-	upd := store.Proxy{ID: id, Name: cur.Name, Enabled: cur.Enabled}
+	upd := store.Proxy{ID: id, Name: cur.Name, SkipTLSVerify: cur.SkipTLSVerify, Enabled: cur.Enabled}
 	if req.Name != nil {
 		upd.Name = strings.TrimSpace(*req.Name)
 	}
 	if upd.Name == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name required"})
 		return
+	}
+	if req.SkipTLSVerify != nil {
+		upd.SkipTLSVerify = *req.SkipTLSVerify
 	}
 	if req.Enabled != nil {
 		upd.Enabled = *req.Enabled
@@ -941,7 +948,7 @@ func (a *Admin) handleCheckProxy(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "stored proxy url is invalid"})
 			return
 		}
-		client, err = egress.Client(u)
+		client, err = egress.Client(u, row.SkipTLSVerify)
 		if err != nil {
 			errJSON(w, err)
 			return
@@ -1832,6 +1839,7 @@ func (a *Admin) handleHealth(w http.ResponseWriter, r *http.Request) {
 		Name             string   `json:"name"`
 		Scheme           string   `json:"scheme"`
 		Host             string   `json:"host"`
+		SkipTLSVerify    bool     `json:"skip_tls_verify"`
 		Enabled          bool     `json:"enabled"`
 		Calls            int64    `json:"calls"`
 		Errors           int64    `json:"errors"`
@@ -1849,7 +1857,7 @@ func (a *Admin) handleHealth(w http.ResponseWriter, r *http.Request) {
 	for _, px := range snap.Proxies {
 		calls, errs := px.Breaker.Stats()
 		v := proxyHealth{ID: px.ID, Name: px.Name, Scheme: px.Scheme, Host: px.Host,
-			Enabled: px.Enabled, UsedBy: usedBy[px.ID],
+			SkipTLSVerify: px.SkipTLSVerify, Enabled: px.Enabled, UsedBy: usedBy[px.ID],
 			Calls: calls, Errors: errs,
 			CooldownRemainMS: px.Breaker.CooldownRemainingMS(now)}
 		if v.UsedBy == nil {

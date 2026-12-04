@@ -5,6 +5,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"fastgateway/internal/egress"
 )
 
 func newTestProxy(id int64, b *ProxyBreaker) *Proxy {
@@ -103,5 +105,28 @@ func TestPickClientWithoutCursor(t *testing.T) {
 	c, px := p.PickClient(0)
 	if px == nil || px.ID != 1 || c != px.Client {
 		t.Fatal("cursorless provider must use its pool member")
+	}
+}
+
+func TestProxyClientCacheRebuildsOnTLSModeChange(t *testing.T) {
+	m := NewManager()
+	u, err := egress.Parse("http://127.0.0.1:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1 := m.proxyClientLocked(7, u, false)
+	c2 := m.proxyClientLocked(7, u, false)
+	if c1 != c2 {
+		t.Fatal("identical configuration must reuse the cached client")
+	}
+	c3 := m.proxyClientLocked(7, u, true)
+	if c3 == c2 {
+		t.Fatal("a TLS-mode change must rebuild the client")
+	}
+	if it := c3.Transport.(*http.Transport); !it.TLSClientConfig.InsecureSkipVerify {
+		t.Fatal("the rebuilt client must skip verification")
+	}
+	if st := c2.Transport.(*http.Transport); st.TLSClientConfig.InsecureSkipVerify {
+		t.Fatal("the secure client must be untouched")
 	}
 }

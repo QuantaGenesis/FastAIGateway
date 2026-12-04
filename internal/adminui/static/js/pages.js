@@ -1019,7 +1019,13 @@
                 return h("tr", null,
                   h("td", { class: "num mono" }, i + 1),
                   h("td", { style: { fontWeight: "600" } }, px.name),
-                  h("td", null, h("span", { class: "chip" }, px.scheme + " "), " ", h("span", { class: "mono small" }, px.host)),
+                  h("td", null, h("span", { class: "chip" }, px.scheme + " "), " ",
+                    h("span", { class: "mono small" }, px.host),
+                    px.skip_tls_verify ? " " + (() => {
+                      const b = FG.badge("TLS skip", "warning", false);
+                      b.title = "Certificate verification is disabled for this proxy (curl -k)";
+                      return b;
+                    })() : null),
                   h("td", { class: "num small mono" }, FG.fmt(px.calls || 0)),
                   h("td", null, statusEl),
                   h("td", { style: { textAlign: "right", whiteSpace: "nowrap" } },
@@ -1164,6 +1170,7 @@
         const name = h("input", { class: "input", placeholder: "e.g. eu-egress, tor-exit-2", value: existing ? existing.name : "" });
         const url = h("input", { class: "input mono", placeholder: "socks5://user:pass@host:1080",
           value: "", autocomplete: "off" });
+        const skipTLS = h("input", { type: "checkbox", checked: existing ? !!existing.skip_tls_verify : false });
         const enabled = h("input", { type: "checkbox", checked: existing ? existing.enabled : true });
         const save = h("button", { class: "btn primary", type: "button" }, isEdit ? "Save changes" : "Create proxy");
         save.addEventListener("click", async () => {
@@ -1175,7 +1182,7 @@
             return;
           }
           FG.withSpinner(save, true, isEdit ? "Saving…" : "Creating…");
-          const payload = { name: name.value.trim(), enabled: enabled.checked };
+          const payload = { name: name.value.trim(), enabled: enabled.checked, skip_tls_verify: skipTLS.checked };
           if (url.value.trim()) payload.url = url.value.trim();
           try {
             if (isEdit) await api.put("/proxies/" + existing.id, payload);
@@ -1191,6 +1198,11 @@
             FG.field("Proxy URL", url, isEdit
               ? "Leave empty to keep the stored URL (credentials are not shown). Supported: http, https, socks5, socks5h."
               : "Full URL with optional credentials. Example: socks5://user:pass@10.0.0.5:1080"),
+            FG.field("Skip TLS verification",
+              h("label", { style: { display: "flex", gap: "8px", alignItems: "center" } },
+                skipTLS,
+                h("span", { class: "small muted" }, "accept the proxy's certificates (curl -k)")),
+              "For proxies that intercept TLS and re-present the target with their own certificate. The proxy sees provider traffic and API keys in cleartext — only enable for proxies you control."),
             FG.field("Enabled", h("label", { style: { display: "flex", gap: "8px", alignItems: "center" } }, enabled, h("span", { class: "small muted" }, "route traffic through this proxy"))),
             err),
           [h("button", { class: "btn ghost", type: "button", onclick: () => modal.close() }, "Cancel"), save]);
@@ -1248,7 +1260,13 @@
             }, px.enabled ? "Disable" : "Enable");
             return h("tr", null,
               h("td", { style: { fontWeight: "600" } }, px.name),
-              h("td", null, h("span", { class: "chip" }, px.scheme + " "), " ", h("span", { class: "mono small" }, px.host)),
+              h("td", null, h("span", { class: "chip" }, px.scheme + " "), " ",
+                h("span", { class: "mono small" }, px.host),
+                px.skip_tls_verify ? " " + (() => {
+                  const b = FG.badge("TLS skip", "warning", false);
+                  b.title = "Certificate verification is disabled for this proxy (curl -k)";
+                  return b;
+                })() : null),
               h("td", null, (px.used_by || []).length
                 ? px.used_by.map((n) => h("a", { class: "chip", href: "#/providers", title: n }, n))
                 : h("span", { class: "small faint" }, "—")),

@@ -80,6 +80,7 @@ func (s *Store) migrate() error {
 			scheme TEXT NOT NULL CHECK(scheme IN ('http','https','socks5','socks5h')),
 			host TEXT NOT NULL,
 			url_encrypted BLOB NOT NULL,
+			skip_tls_verify INTEGER NOT NULL DEFAULT 0,
 			enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS usage_minutes (
 			minute INTEGER NOT NULL, endpoint_key_id INTEGER NOT NULL, combo_id INTEGER NOT NULL,
@@ -119,6 +120,7 @@ func (s *Store) migrate() error {
 	for _, col := range []struct{ table, name, definition string }{
 		{"providers", "max_inflight", "INTEGER NOT NULL DEFAULT 0"},
 		{"providers", "proxy_ids", "TEXT NOT NULL DEFAULT '[]'"},
+		{"proxies", "skip_tls_verify", "INTEGER NOT NULL DEFAULT 0"},
 		{"combo_steps", "key_policy", "TEXT NOT NULL DEFAULT 'weighted'"},
 		{"combo_steps", "tier", "INTEGER NOT NULL DEFAULT 0"},
 		{"endpoint_keys", "key_encrypted", "BLOB"},
@@ -402,15 +404,18 @@ type Provider struct {
 // Proxy is one egress proxy. URLEncrypted holds the full URL (including any
 // credentials) sealed with the master key; Scheme and Host are non-secret
 // denormalized copies for list views, so the secret never needs decrypting
-// outside the snapshot build.
+// outside the snapshot build. SkipTLSVerify is the curl -k equivalent: for
+// proxies that intercept TLS and re-present the target's hostname with
+// their own certificate.
 type Proxy struct {
-	ID           int64  `json:"id"`
-	Name         string `json:"name"`
-	Scheme       string `json:"scheme"`
-	Host         string `json:"host"`
-	URLEncrypted []byte `json:"-"` // never serialized
-	Enabled      bool   `json:"enabled"`
-	CreatedAt    int64  `json:"created_at"`
+	ID            int64  `json:"id"`
+	Name          string `json:"name"`
+	Scheme        string `json:"scheme"`
+	Host          string `json:"host"`
+	URLEncrypted  []byte `json:"-"` // never serialized
+	SkipTLSVerify bool   `json:"skip_tls_verify"`
+	Enabled       bool   `json:"enabled"`
+	CreatedAt     int64  `json:"created_at"`
 }
 
 type ProviderKey struct {

@@ -487,11 +487,11 @@ func (m *Manager) Build(st *store.Store, decrypt func([]byte) (string, error)) e
 			m.proxyBreakers[pr.ID] = br
 		}
 		px := &Proxy{ID: pr.ID, Name: pr.Name, Scheme: pr.Scheme, Host: pr.Host,
-			Enabled: pr.Enabled, Breaker: br}
+			SkipTLSVerify: pr.SkipTLSVerify, Enabled: pr.Enabled, Breaker: br}
 		pt, err := decrypt(pr.URLEncrypted)
 		if err == nil {
 			if u, perr := egress.Parse(pt); perr == nil {
-				px.URL, px.Client = u.String(), m.proxyClientLocked(pr.ID, u)
+				px.URL, px.Client = u.String(), m.proxyClientLocked(pr.ID, u, pr.SkipTLSVerify)
 			}
 		}
 		// undecryptable or invalid rows stay out of the snapshot's routable

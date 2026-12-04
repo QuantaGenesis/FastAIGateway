@@ -229,7 +229,7 @@ func (s *Store) ListAllProviderKeyIDs() (map[int64]int64, error) {
 // ---- egress proxies ----
 
 func (s *Store) ListProxies() ([]Proxy, error) {
-	rows, err := s.db.Query(`SELECT id,name,scheme,host,url_encrypted,enabled,created_at FROM proxies ORDER BY id`)
+	rows, err := s.db.Query(`SELECT id,name,scheme,host,url_encrypted,skip_tls_verify,enabled,created_at FROM proxies ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -237,7 +237,7 @@ func (s *Store) ListProxies() ([]Proxy, error) {
 	out := []Proxy{}
 	for rows.Next() {
 		var p Proxy
-		if err := rows.Scan(&p.ID, &p.Name, &p.Scheme, &p.Host, &p.URLEncrypted, &p.Enabled, &p.CreatedAt); err != nil {
+		if err := rows.Scan(&p.ID, &p.Name, &p.Scheme, &p.Host, &p.URLEncrypted, &p.SkipTLSVerify, &p.Enabled, &p.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, p)
@@ -246,8 +246,8 @@ func (s *Store) ListProxies() ([]Proxy, error) {
 }
 
 func (s *Store) CreateProxy(p *Proxy) error {
-	res, err := s.db.Exec(`INSERT INTO proxies(name,scheme,host,url_encrypted,enabled,created_at)
-		VALUES(?,?,?,?,?,?)`, p.Name, p.Scheme, p.Host, p.URLEncrypted, p.Enabled, now())
+	res, err := s.db.Exec(`INSERT INTO proxies(name,scheme,host,url_encrypted,skip_tls_verify,enabled,created_at)
+		VALUES(?,?,?,?,?,?,?)`, p.Name, p.Scheme, p.Host, p.URLEncrypted, p.SkipTLSVerify, p.Enabled, now())
 	if err != nil {
 		return err
 	}
@@ -260,7 +260,7 @@ func (s *Store) CreateProxy(p *Proxy) error {
 // omitted the URL), and updates Scheme/Host only together with a new URL.
 func (s *Store) UpdateProxy(p *Proxy) error {
 	if p.URLEncrypted == nil {
-		res, err := s.db.Exec(`UPDATE proxies SET name=?,enabled=? WHERE id=?`, p.Name, p.Enabled, p.ID)
+		res, err := s.db.Exec(`UPDATE proxies SET name=?,skip_tls_verify=?,enabled=? WHERE id=?`, p.Name, p.SkipTLSVerify, p.Enabled, p.ID)
 		if err != nil {
 			return err
 		}
@@ -269,8 +269,8 @@ func (s *Store) UpdateProxy(p *Proxy) error {
 		}
 		return nil
 	}
-	res, err := s.db.Exec(`UPDATE proxies SET name=?,scheme=?,host=?,url_encrypted=?,enabled=? WHERE id=?`,
-		p.Name, p.Scheme, p.Host, p.URLEncrypted, p.Enabled, p.ID)
+	res, err := s.db.Exec(`UPDATE proxies SET name=?,scheme=?,host=?,url_encrypted=?,skip_tls_verify=?,enabled=? WHERE id=?`,
+		p.Name, p.Scheme, p.Host, p.URLEncrypted, p.SkipTLSVerify, p.Enabled, p.ID)
 	if err != nil {
 		return err
 	}
