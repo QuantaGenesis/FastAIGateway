@@ -18,37 +18,71 @@
     { pattern: /^#\/keys$/, page: "keys" },
   ];
 
+  let currentContent = null;
+  let closeMobileNav = () => {};
+
   const shell = () => {
     const root = document.getElementById("root");
     root.innerHTML = "";
     const content = h("main", { class: "content" });
+    const backdrop = h("div", { class: "sidebar-backdrop" });
     const navEl = h("nav", { class: "sidebar" },
       h("div", { class: "brand" },
-        h("div", { class: "brand-logo" }, "f"),
-        h("span", { class: "brand-name" }, "fastgateway")),
-      h("div", { class: "nav-section" }, "Manage"),
-      ...NAV.map((n) => h("a", { class: "nav-item", dataset: { route: n.route }, href: n.route },
-        FG.icons[n.icon](), n.label)),
-      h("div", { class: "sidebar-foot" }, "single-binary gateway"));
+        h("div", { class: "brand-logo" }, FG.icons.logo()),
+        h("div", { class: "brand-meta" },
+          h("span", { class: "brand-name" }, "FASTGATEWAY"),
+          h("span", { class: "brand-tag" }, "CONTROL PLANE"))),
+      h("div", { class: "nav-wrap" },
+        h("div", { class: "nav-section" }, "// NAVIGATION"),
+        ...NAV.map((n) => h("a", {
+          class: "nav-item",
+          dataset: { route: n.route },
+          href: n.route,
+          onclick: () => closeMobileNav(),
+        }, FG.icons[n.icon](), n.label))),
+      h("div", { class: "sidebar-foot" },
+        h("span", null, "STATUS: ONLINE"),
+        h("span", { class: "pulse-dot" })));
+
+    closeMobileNav = () => {
+      navEl.classList.remove("open");
+      backdrop.classList.remove("open");
+    };
+    backdrop.addEventListener("click", closeMobileNav);
+
+    const menuBtn = h("button", {
+      class: "btn ghost sm icon-only mobile-menu-btn",
+      type: "button",
+      title: "Menu",
+      onclick: () => {
+        const open = !navEl.classList.contains("open");
+        navEl.classList.toggle("open", open);
+        backdrop.classList.toggle("open", open);
+      },
+    }, FG.icons.menu());
+
     const titleEl = h("h1", null, "");
     const subEl = h("span", { class: "topbar-sub" }, "");
     const topbar = h("div", { class: "topbar" },
-      h("div", { class: "topbar-title" }, titleEl, subEl),
+      h("div", { class: "topbar-left" },
+        menuBtn,
+        h("div", { class: "topbar-title" }, titleEl, subEl)),
       h("button", {
-        class: "btn ghost sm", onclick: async () => {
+        class: "btn ghost sm", type: "button", onclick: async () => {
           try { await api.post("/logout"); } catch (_) {}
           FG.session.setAuthed(false);
           location.hash = "#/login";
         },
       }, FG.icons.logout(), " Sign out"));
-    root.append(h("div", { class: "shell" }, navEl, h("div", { class: "main" }, topbar, content)));
+    root.append(backdrop, h("div", { class: "shell" }, navEl, h("div", { class: "main" }, topbar, content)));
     return content;
   };
 
-  let currentContent = null;
-
   const render = () => {
     FG.renderGen = (FG.renderGen || 0) + 1;
+    if (FG._dashTimer) { clearInterval(FG._dashTimer); FG._dashTimer = null; }
+    closeMobileNav();
+
     const hash = location.hash || "#/dashboard";
     const authed = FG.session.authed;
     let match = null, pageName = null, params = [];
@@ -63,6 +97,8 @@
     if (authed && pageName === "login") { location.hash = "#/dashboard"; return; }
 
     if (pageName === "login") {
+      currentContent = null;
+      document.title = "Sign in · fastgateway";
       document.getElementById("root").innerHTML = "";
       document.getElementById("root").append(FG.pages.login.render());
       return;

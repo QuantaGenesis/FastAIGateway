@@ -1,4 +1,4 @@
-/* pages.js — all views. FG.pages[name] = { title, sub, render(params) }. */
+/* pages.js — all views. FG.pages[name] = { title, sub, render(content, params) }. */
 (() => {
   const { h, api } = FG;
   FG.pages = {};
@@ -9,11 +9,24 @@
     render() {
       const err = FG.formError();
       const pw = h("input", { class: "input", type: "password", placeholder: "Admin password", autofocus: "" });
+      let shown = false;
+      const eyeBtn = h("button", {
+        class: "input-eye", type: "button", title: "Show password",
+        onclick: () => {
+          shown = !shown;
+          pw.type = shown ? "text" : "password";
+          eyeBtn.innerHTML = "";
+          eyeBtn.append(shown ? FG.icons.eyeOff() : FG.icons.eye());
+        },
+      }, FG.icons.eye());
       const btn = h("button", { class: "btn primary", type: "submit" }, "Sign in");
+      let busy = false;
       const submit = async (e) => {
         e.preventDefault();
+        if (busy) return;
         err.hide();
         if (!pw.value) { err.show("Enter the admin password."); return; }
+        busy = true;
         FG.withSpinner(btn, true, "Signing in…");
         try {
           await api.post("/login", { password: pw.value });
@@ -22,20 +35,20 @@
         } catch (ex) {
           err.show(ex.status === 401 ? "Wrong password. Try again." : "Login failed: " + ex.message);
           FG.withSpinner(btn, false);
+        } finally {
+          busy = false;
         }
       };
-      pw.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(e); });
-      btn.addEventListener("click", submit);
       return h("div", { class: "login-wrap" },
         h("div", { class: "login-card" },
           h("div", { class: "card" },
             h("div", { class: "login-brand" },
-              h("div", { class: "brand-logo" }, "f"),
+              h("div", { class: "brand-logo" }, FG.icons.logo()),
               h("div", null,
                 h("h1", null, "fastgateway"),
                 h("p", null, "Sign in to manage providers, routing and keys"))),
             h("form", { onsubmit: submit },
-              FG.field("Password", pw),
+              FG.field("Password", h("div", { class: "input-group" }, pw, eyeBtn)),
               err,
               btn))));
     },
@@ -44,7 +57,7 @@
   /* ================= DASHBOARD ================= */
   FG.pages.dashboard = {
     title: "Dashboard",
-    sub: "Traffic, tokens, failures and error sources across the gateway.",
+    sub: "Real-time traffic, token throughput, upstream health and error telemetry.",
     async render(content) {
       const gen = FG.renderGen;
       const root = h("div", null, h("div", { class: "loading-block" }, h("span", { class: "spinner" })));
@@ -62,23 +75,28 @@
           : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
       };
 
-      const kpi = (label, value, sub, errCls) =>
-        h("div", { class: "kpi" },
+      const kpi = (label, value, sub, variant) =>
+        h("div", { class: "kpi" + (variant === "err" ? " kpi-err" : variant === "ok" ? " kpi-ok" : "") },
           h("div", { class: "k-label" }, label),
-          h("div", { class: "k-value" + (errCls ? " err" : "") }, value),
+          h("div", { class: "k-value" + (variant === "err" ? " err" : variant === "ok" ? " ok" : "") }, value),
           sub ? h("div", { class: "k-sub" }, sub) : null);
 
-      /* ---- chart: gridlines, axis, tooltip, rounded bars ---- */
+      const metricSeg = () =>
+        h("div", { class: "seg" },
+          ...[["requests", "Requests"], ["tokens", "Tokens"], ["errors", "Errors"]].map(([id, label]) =>
+            h("button", { class: metric === id ? "on" : "", type: "button", onclick: () => { metric = id; redraw(); } }, label)));
+
+      /* ---- chart ---- */
       const chartCard = () => {
         const minutes = cache.stats.minutes || [];
         const wrap = h("div");
         if (!minutes.length) {
           wrap.append(h("div", { class: "chart" },
             h("div", { class: "c-empty" },
-              FG.empty("no traffic yet", "Requests through the gateway will appear here."))));
+              FG.empty(null, "No traffic recorded yet", "Requests routed through fastgateway will appear here."))));
           return h("div", { class: "card" },
             h("div", { class: "card-title" },
-              h("h3", null, "Traffic"),
+              h("h3", null, "Traffic telemetry"),
               h("div", { class: "side" }, metricSeg())),
             wrap);
         }
@@ -112,7 +130,6 @@
         const el = h("div", { class: "chart" });
         const tip = h("div", { class: "chart-tip" });
         el.append(tip);
-        // gridlines + value scale (right gutter)
         for (const f of [0.25, 0.5, 0.75, 1]) {
           el.append(h("div", { class: "c-grid", style: { bottom: (f * 100) + "%" } }));
           if (f === 0.5 || f === 1) {
@@ -120,6 +137,7 @@
               FG.fmt(Math.round(yMax * f))));
           }
         }
+        el.append(h("div", { class: "c-val", style: { bottom: "0%" } }, "0"));
         el.append(h("div", { class: "c-axis" }));
         const n = buckets.length;
         buckets.forEach((b, i) => {
@@ -134,11 +152,11 @@
             class: "c-bar",
             style: {
               position: "absolute", bottom: "0",
-              left: `calc((100% - 44px) * ${i / n})`,
-              width: `calc((100% - 44px) / ${n} - 2px)`,
-              height: Math.max(hpct, total > 0 ? 2 : 0.6) + "%",
-              opacity: total > 0 ? ".82" : "1",
-              borderRadius: "2.5px 2.5px 0 0",
+              left: `calc((100% - 48px) * ${i / n})`,
+              width: `max(2px, calc((100% - 48px) / ${n} - 2px))`,
+              height: Math.max(hpct, total > 0 ? 2 : 0.8) + "%",
+              opacity: total > 0 ? ".9" : "1",
+              borderRadius: "1px 1px 0 0",
             },
             onmouseenter: () => {
               tip.innerHTML = "";
@@ -147,52 +165,52 @@
                 h("div", null, FG.fmt(b.r) + " requests · ", h("span", { class: "t-err" }, FG.fmt(b.e) + " failed")),
                 metric === "tokens"
                   ? h("div", null,
-                      h("span", { style: { color: "var(--success)" } }, FG.fmt(b.i) + " in"),
+                      h("span", { style: { color: "var(--primary)" } }, FG.fmt(b.i) + " in"),
                       " · ",
-                      h("span", { style: { color: "var(--info)" } }, FG.fmt(b.o) + " out"))
-                  : h("div", { class: "muted" }, FG.fmt(b.i + b.o) + " tokens (in + out)"));
+                      h("span", { style: { color: "var(--muted)" } }, FG.fmt(b.o) + " out"))
+                  : h("div", { class: "muted" }, FG.fmt(b.i + b.o) + " tokens"));
               const er = el.getBoundingClientRect();
               const br = bar.getBoundingClientRect();
-              tip.style.left = Math.max(60, Math.min(er.width - 60, br.left - er.left + br.width / 2)) + "px";
+              tip.style.left = Math.max(76, Math.min(er.width - 96, br.left - er.left + br.width / 2)) + "px";
               tip.style.opacity = "1";
             },
             onmouseleave: () => { tip.style.opacity = "0"; },
           });
           if (metric === "tokens" && total > 0) {
-            // stacked: input (green) at the base, output (blue) on top
             bar.append(
-              h("div", { style: { position: "absolute", bottom: "0", left: "0", width: "100%", height: inPct + "%", background: "var(--success)", borderRadius: "2.5px 2.5px 0 0" } }));
+              h("div", { style: { position: "absolute", bottom: "0", left: "0", width: "100%", height: inPct + "%", background: "var(--primary)" } }));
             if (inPct < 100) {
               bar.append(
-                h("div", { style: { position: "absolute", bottom: inPct + "%", left: "0", width: "100%", height: (100 - inPct) + "%", background: "var(--info)", borderRadius: "2.5px 2.5px 0 0" } }));
+                h("div", { style: { position: "absolute", bottom: inPct + "%", left: "0", width: "100%", height: (100 - inPct) + "%", background: "var(--faint)" } }));
             }
           } else if (errPart > 0 && okPart > 0) {
             bar.append(
-              h("div", { style: { position: "absolute", inset: "0", background: "rgba(250,250,250,.8)", borderRadius: "2.5px 2.5px 0 0" } }),
-              h("div", { style: { position: "absolute", bottom: "0", left: "0", width: "100%", height: epct + "%", background: "var(--error)", borderRadius: "2.5px 2.5px 0 0" } }));
+              h("div", { style: { position: "absolute", inset: "0", background: "var(--primary)" } }),
+              h("div", { style: { position: "absolute", bottom: "0", left: "0", width: "100%", height: epct + "%", background: "var(--error)" } }));
           } else if (total > 0) {
-            bar.style.background = metric === "errors" ? "var(--error)" : "rgba(250,250,250,.8)";
+            bar.style.background = metric === "errors" ? "var(--error)" : "var(--primary)";
           } else {
             bar.style.background = "var(--surface-3)";
-            bar.style.opacity = "1";
           }
           el.append(bar);
         });
+        const midBucket = buckets[Math.floor(buckets.length / 2)];
         wrap.append(el,
           h("div", { class: "c-x" },
             h("span", null, fmtT(buckets[0].startMin)),
+            midBucket ? h("span", null, fmtT(midBucket.startMin)) : null,
             h("span", null, "now")));
         const legend =
           metric === "requests"
             ? h("div", { class: "chart-legend" },
-                h("span", { class: "legend-item" }, h("span", { class: "legend-swatch", style: { background: "rgba(250,250,250,.8)" } }), "requests"),
+                h("span", { class: "legend-item" }, h("span", { class: "legend-swatch", style: { background: "var(--primary)" } }), "ok"),
                 h("span", { class: "legend-item" }, h("span", { class: "legend-swatch", style: { background: "var(--error)" } }), "failed"))
             : metric === "errors"
               ? h("div", { class: "chart-legend" },
                   h("span", { class: "legend-item" }, h("span", { class: "legend-swatch", style: { background: "var(--error)" } }), "failed requests"))
               : h("div", { class: "chart-legend" },
-                  h("span", { class: "legend-item" }, h("span", { class: "legend-swatch", style: { background: "var(--success)" } }), "input tokens"),
-                  h("span", { class: "legend-item" }, h("span", { class: "legend-swatch", style: { background: "var(--info)" } }), "output tokens"));
+                  h("span", { class: "legend-item" }, h("span", { class: "legend-swatch", style: { background: "var(--primary)" } }), "input"),
+                  h("span", { class: "legend-item" }, h("span", { class: "legend-swatch", style: { background: "var(--faint)" } }), "output"));
         return h("div", { class: "card" },
           h("div", { class: "card-title" },
             h("h3", null, metric === "requests" ? "Requests per minute" : metric === "tokens" ? "Tokens per minute" : "Failed requests per minute"),
@@ -200,22 +218,18 @@
           wrap);
       };
 
-      const metricSeg = () =>
-        h("div", { class: "seg" },
-          ...[["requests", "Requests"], ["tokens", "Tokens"], ["errors", "Errors"]].map(([id, label]) =>
-            h("button", { class: metric === id ? "on" : "", onclick: () => { metric = id; redraw(); } }, label)));
+      const errCell = (r) => {
+        const td = h("td", { class: "num mono", style: { color: r.errors ? "var(--error)" : null } }, FG.fmt(r.errors));
+        if (r.errors > 0 && r.requests > 0) {
+          td.append(h("span", { class: "faint" }, " (" + Math.round(100 * r.errors / r.requests) + "%)"));
+        }
+        return td;
+      };
 
       /* ---- breakdown: by provider ---- */
       const providerCard = () => {
         const rows = cache.stats.by_provider || [];
         const totalReq = rows.reduce((a, r) => a + r.requests, 0) || 1;
-        const errCell = (r) => {
-          const td = h("td", { class: "num mono", style: { color: r.errors ? "var(--error)" : null } }, FG.fmt(r.errors));
-          if (r.errors > 0 && r.requests > 0) {
-            td.append(h("span", { class: "faint" }, " (" + Math.round(100 * r.errors / r.requests) + "%)"));
-          }
-          return td;
-        };
         const shareCell = (r) => {
           const pct = Math.min(100, 100 * r.requests / totalReq);
           return h("td", { class: "num" },
@@ -224,18 +238,19 @@
               h("div", { class: "share-bar" }, h("div", { style: { width: pct + "%" } }))));
         };
         const body = rows.map((r) => h("tr", null,
-          h("td", { style: { fontWeight: "550" } }, r.name),
+          h("td", { style: { fontWeight: "600" } }, r.name),
           h("td", { class: "num mono" }, FG.fmt(r.requests)),
           errCell(r),
           h("td", { class: "num mono" }, FG.fmt(r.input_tokens + r.output_tokens)),
           h("td", { class: "num mono" }, FG.money(r.cost)),
           shareCell(r)));
         return h("div", { class: "card" },
-          h("div", { class: "card-title" }, h("h3", null, "Providers"),
-            h("span", { class: "small faint" }, "usage attributed via routed model")),
+          h("div", { class: "card-title" },
+            h("h3", null, "Providers"),
+            h("span", { class: "small faint" }, "by routed model")),
           !rows.length
             ? h("p", { class: "muted small", style: { margin: "0" } }, "No usage in this range.")
-            : h("div", { class: "table-wrap" }, h("table", { class: "table" },
+            : h("div", { class: "table-panel" }, h("table", { class: "table" },
                 h("tr", null, h("th", null, "Provider"), h("th", { class: "num" }, "Req"), h("th", { class: "num" }, "Failed"), h("th", { class: "num" }, "Tokens"), h("th", { class: "num" }, "Cost"), h("th", { class: "num" }, "Share")),
                 ...body)));
       };
@@ -243,28 +258,22 @@
       /* ---- breakdown: by API key (endpoint) ---- */
       const apiKeysCard = () => {
         const rows = cache.stats.by_endpoint || [];
-        const errCell = (r) => {
-          const td = h("td", { class: "num mono", style: { color: r.errors ? "var(--error)" : null } }, FG.fmt(r.errors));
-          if (r.errors > 0 && r.requests > 0) {
-            td.append(h("span", { class: "faint" }, " (" + Math.round(100 * r.errors / r.requests) + "%)"));
-          }
-          return td;
-        };
         const body = rows.map((r) => h("tr", null,
           h("td", null,
-            h("span", { style: { fontWeight: "550" } }, r.name),
-            !r.enabled ? h("span", { class: "faint small" }, " disabled") : null),
+            h("span", { style: { fontWeight: "600" } }, r.name),
+            !r.enabled ? h("span", { class: "faint small" }, " · disabled") : null),
           h("td", { class: "num mono" }, FG.fmt(r.requests)),
           errCell(r),
           h("td", { class: "num mono" }, FG.fmt(r.input_tokens + r.output_tokens)),
-          h("td", { class: "num" }, r.quota_tokens > 0 ? FG.quotaBar(r.quota_used, r.quota_tokens) : h("span", { class: "faint small" }, "-")),
+          h("td", { class: "num" }, r.quota_tokens > 0 ? FG.quotaBar(r.quota_used, r.quota_tokens) : h("span", { class: "faint small" }, "—")),
           h("td", { class: "num mono" }, FG.money(r.cost))));
         return h("div", { class: "card" },
-          h("div", { class: "card-title" }, h("h3", null, "API keys"),
-            h("span", { class: "small faint" }, "client-facing endpoint keys")),
+          h("div", { class: "card-title" },
+            h("h3", null, "API keys"),
+            h("span", { class: "small faint" }, "client endpoints")),
           !rows.length
             ? h("p", { class: "muted small", style: { margin: "0" } }, "No usage in this range.")
-            : h("div", { class: "table-wrap" }, h("table", { class: "table" },
+            : h("div", { class: "table-panel" }, h("table", { class: "table" },
                 h("tr", null, h("th", null, "Key"), h("th", { class: "num" }, "Req"), h("th", { class: "num" }, "Failed"), h("th", { class: "num" }, "Tokens"), h("th", { class: "num" }, "Quota"), h("th", { class: "num" }, "Cost")),
                 ...body)));
       };
@@ -279,26 +288,33 @@
             h("h3", null, "Upstream keys"),
             h("div", { class: "side" },
               cooling > 0 ? FG.badge(cooling + " cooling", "warning") : null,
-              h("span", { class: "small faint" }, "attempt stats since start"))),
+              h("span", { class: "small faint" }, "runtime health since boot"))),
           !keys.length
             ? h("p", { class: "muted small", style: { margin: "0" } }, "No provider keys configured.")
-            : h("div", { class: "table-wrap" }, h("table", { class: "table" },
-                h("tr", null, h("th", null, "Provider"), h("th", null, "Key"), h("th", { class: "num" }, "Calls"), h("th", { class: "num" }, "Errors"), h("th", { class: "num" }, "Rate"), h("th", null, "Last failure"), h("th", null, "Status")),
+            : h("div", { class: "table-panel" }, h("table", { class: "table" },
+                h("tr", null, h("th", null, "Provider"), h("th", null, "Key"), h("th", { class: "num" }, "Calls"), h("th", { class: "num" }, "Errors"), h("th", { class: "num" }, "Err rate"), h("th", null, "Last failure"), h("th", null, "Status")),
                 ...keys.slice(0, 12).map((k) => {
                   const rate = k.calls > 0 ? (100 * k.errors / k.calls) : 0;
                   const last = k.last_err_ms > 0
-                    ? (k.last_status ? k.last_status + " - " : "") + FG.timeAgo(k.last_err_ms)
+                    ? (k.last_status ? k.last_status + " · " : "") + FG.timeAgo(k.last_err_ms)
                     : "";
-                  const cb = FG.cooldownBadge();
-                  cb.update(k.cooldown_remain_ms);
+                  let statusBadge;
+                  if (k.status === "disabled") {
+                    statusBadge = FG.badge("disabled", "");
+                  } else if (k.cooldown_remain_ms > 0) {
+                    statusBadge = FG.cooldownBadge();
+                    statusBadge.update(k.cooldown_remain_ms);
+                  } else {
+                    statusBadge = FG.badge("active", "success");
+                  }
                   return h("tr", null,
-                    h("td", { style: { fontWeight: "550" } }, k.provider_name || "#" + k.provider_id),
+                    h("td", { style: { fontWeight: "600" } }, k.provider_name || "#" + k.provider_id),
                     h("td", { class: "mono muted" }, k.name),
                     h("td", { class: "num mono" }, FG.fmt(k.calls)),
                     h("td", { class: "num mono", style: { color: k.errors ? "var(--error)" : null } }, FG.fmt(k.errors)),
-                    h("td", { class: "num mono", style: { color: rate >= 20 && k.calls > 2 ? "var(--error)" : rate > 0 && k.calls > 2 ? "var(--warning)" : null } }, k.calls > 0 ? rate.toFixed(rate < 10 ? 1 : 0) + "%" : "-"),
-                    h("td", { class: "small muted" }, last || h("span", { class: "faint" }, "-")),
-                    h("td", null, k.cooldown_remain_ms > 0 ? cb : k.status === "active" ? FG.badge("active", "success") : FG.badge(k.status, "error")));
+                    h("td", { class: "num mono", style: { color: rate >= 20 && k.calls > 2 ? "var(--error)" : rate > 0 && k.calls > 2 ? "var(--warning)" : null } }, k.calls > 0 ? rate.toFixed(rate < 10 ? 1 : 0) + "%" : "—"),
+                    h("td", { class: "small muted mono" }, last || h("span", { class: "faint" }, "—")),
+                    h("td", null, statusBadge));
                 }))));
       };
 
@@ -306,53 +322,54 @@
       const modelsCard = () => {
         const rows = (cache.stats.by_model || []).slice(0, 8);
         return h("div", { class: "card" },
-          h("div", { class: "card-title" }, h("h3", null, "Top models"),
+          h("div", { class: "card-title" },
+            h("h3", null, "Top models"),
             h("span", { class: "small faint" }, "top 8 by requests")),
           !rows.length
             ? h("p", { class: "muted small", style: { margin: "0" } }, "No usage in this range.")
-            : h("div", { class: "table-wrap" }, h("table", { class: "table" },
+            : h("div", { class: "table-panel" }, h("table", { class: "table" },
                 h("tr", null, h("th", null, "Model"), h("th", null, "Provider"), h("th", { class: "num" }, "Req"), h("th", { class: "num" }, "Failed"), h("th", { class: "num" }, "Tokens"), h("th", { class: "num" }, "Cost")),
                 ...rows.map((r) => h("tr", null,
-                  h("td", { class: "mono", style: { fontWeight: "550" } }, r.model_name),
-                  h("td", { class: "muted small" }, r.provider_name || "-"),
+                  h("td", { class: "mono", style: { fontWeight: "600" } }, r.model_name),
+                  h("td", { class: "muted small" }, r.provider_name || "—"),
                   h("td", { class: "num mono" }, FG.fmt(r.requests)),
                   h("td", { class: "num mono", style: { color: r.errors ? "var(--error)" : null } }, FG.fmt(r.errors)),
                   h("td", { class: "num mono" }, FG.fmt(r.input_tokens + r.output_tokens)),
                   h("td", { class: "num mono" }, FG.money(r.cost)))))));
       };
 
-      /* ---- recent requests with error mix, TTFB stats + filter ---- */
+      /* ---- recent requests ---- */
       const recentCard = () => {
         const recent = cache.recent || [];
-        const errs = recent.filter((r) => r.status >= 400);
+        const errs = recent.filter((r) => r.status >= 400 || r.status === 0);
         const byStatus = {};
         for (const e of errs) byStatus[e.status] = (byStatus[e.status] || 0) + 1;
         const shown = (recentFilter === "errors" ? errs : recent).slice(0, 15);
         const tt = recent.map((r) => r.ttfb_ms).filter((t) => t > 0).sort((a, b) => a - b);
         const ttfbStat = tt.length
-          ? h("span", { class: "small faint mono" },
-              "ttfb avg " + Math.round(tt.reduce((a, b) => a + b, 0) / tt.length) + "ms · p95 " + tt[Math.min(tt.length - 1, Math.floor(tt.length * 0.95))] + "ms")
+          ? h("span", { class: "chip accent" },
+              "TTFB avg " + Math.round(tt.reduce((a, b) => a + b, 0) / tt.length) + "ms · p95 " + tt[Math.min(tt.length - 1, Math.floor(tt.length * 0.95))] + "ms")
           : null;
         const seg = h("div", { class: "seg" },
-          ...[["all", "All"], ["errors", "Errors"]].map(([id, label]) =>
-            h("button", { class: recentFilter === id ? "on" : "", onclick: () => { recentFilter = id; redraw(); } }, label)));
+          ...[["all", "All"], ["errors", `Errors (${errs.length})`]].map(([id, label]) =>
+            h("button", { class: recentFilter === id ? "on" : "", type: "button", onclick: () => { recentFilter = id; redraw(); } }, label)));
         return h("div", { class: "card" },
           h("div", { class: "card-title" },
             h("h3", null, "Recent requests"),
             h("div", { class: "side" },
               ttfbStat,
               ...Object.entries(byStatus).sort((a, b) => b[1] - a[1]).slice(0, 4).map(([st, cnt]) =>
-                h("span", { class: "chip" + (Number(st) >= 500 || Number(st) === 0 ? " err" : "") }, st + " x" + cnt)),
+                h("span", { class: "chip" + (Number(st) >= 500 || Number(st) === 0 ? " err" : "") }, st + " ×" + cnt)),
               seg)),
-          !recent.length
-            ? h("p", { class: "muted small", style: { margin: "0" } }, "Nothing yet.")
-            : h("div", { class: "table-wrap" }, h("table", { class: "table" },
-                h("tr", null, h("th", null, "Time"), h("th", null, "Key"), h("th", null, "Model"), h("th", { class: "num" }, "Status"), h("th", { class: "num" }, "Attempts"), h("th", { class: "num" }, "In"), h("th", { class: "num" }, "Out"), h("th", { class: "num" }, "TTFB")),
+          !shown.length
+            ? h("p", { class: "muted small", style: { margin: "0" } }, recent.length ? "No errors in recent requests." : "No requests yet.")
+            : h("div", { class: "table-panel" }, h("table", { class: "table" },
+                h("tr", null, h("th", null, "Time"), h("th", null, "Endpoint Key"), h("th", null, "Model"), h("th", { class: "num" }, "Status"), h("th", { class: "num" }, "Attempts"), h("th", { class: "num" }, "In"), h("th", { class: "num" }, "Out"), h("th", { class: "num" }, "TTFB")),
                 ...shown.map((r) => h("tr", null,
-                  h("td", { class: "muted small" }, new Date(r.time_ms).toLocaleTimeString()),
-                  h("td", null, r.endpoint),
+                  h("td", { class: "muted small mono" }, new Date(r.time_ms).toLocaleTimeString()),
+                  h("td", { style: { fontWeight: "500" } }, r.endpoint),
                   h("td", { class: "mono" }, r.model),
-                  h("td", { class: "num" }, FG.badge(String(r.status), r.status < 400 ? "success" : r.status === 429 ? "warning" : "error", false)),
+                  h("td", { class: "num" }, FG.badge(String(r.status), r.status > 0 && r.status < 400 ? "success" : r.status === 429 ? "warning" : "error", false)),
                   h("td", { class: "num mono" }, r.attempts),
                   h("td", { class: "num mono" }, FG.fmt(r.input_tokens)),
                   h("td", { class: "num mono" }, FG.fmt(r.output_tokens)),
@@ -362,17 +379,15 @@
       const autoBtn = () =>
         h("button", {
           class: "btn sm" + (auto ? " primary" : " ghost"),
+          type: "button",
           title: auto ? "Auto-refresh every 30s — click to pause" : "Auto-refresh paused — click to resume",
           onclick: () => { auto = !auto; FG._dashAuto = auto; applyAuto(); redraw(); },
         }, auto ? "Auto 30s" : "Paused");
 
-      let autoTimer = null;
       const applyAuto = () => {
         if (FG._dashTimer) { clearInterval(FG._dashTimer); FG._dashTimer = null; }
-        autoTimer = null;
         if (auto) {
-          autoTimer = setInterval(() => { if (gen === FG.renderGen) load(); }, 30000);
-          FG._dashTimer = autoTimer;
+          FG._dashTimer = setInterval(() => { if (gen === FG.renderGen) load(); }, 30000);
         }
       };
 
@@ -387,27 +402,27 @@
         const errRate = req > 0 ? (100 * errs / req) : 0;
         const perMin = req / rangeMin();
         root.append(
-          h("div", { class: "toolbar" },
-            h("div", { class: "seg" },
-              ...["15m", "24h", "7d"].map((r) =>
-                h("button", { class: range === r ? "on" : "", onclick: () => { range = r; load(); } }, r))),
-            h("span", { class: "small faint", style: { marginRight: "auto" } },
-              cache.updated ? "updated " + cache.updated : ""),
-            autoBtn(),
-            h("button", { class: "btn ghost sm", onclick: () => load() }, FG.icons.refresh(), " Refresh")),
-          h("div", { class: "kpi-grid", style: { marginBottom: "14px" } },
-            kpi("Requests", FG.fmt(req), (perMin >= 100 ? FG.fmt(Math.round(perMin)) : perMin.toFixed(1)) + "/min avg"),
-            kpi("Failed", FG.fmt(errs), errs > 0 ? errRate.toFixed(errRate < 10 ? 1 : 0) + "% of requests" : "none", errs > 0),
-            kpi("Success rate", req > 0 ? (100 - errRate).toFixed(errRate < 10 ? 1 : 0) + "%" : "-", req + " requests served"),
-            kpi("Input tokens", FG.fmt(inTok), "prompt side"),
-            kpi("Output tokens", FG.fmt(outTok), "completion side"),
-            kpi("Est. cost", FG.money(cost), inTok + outTok > 0 ? "$" + (cost / ((inTok + outTok) / 1e6)).toFixed(2) + " / 1M tok" : "no prices set")),
-          chartCard(),
-          h("div", { class: "grid2", style: { marginBottom: "14px" } },
-            providerCard(), apiKeysCard()),
-          h("div", { style: { marginBottom: "14px" } }, upstreamCard()),
-          h("div", { class: "grid2" },
-            modelsCard(), recentCard()));
+          h("div", { class: "dash-stack" },
+            h("div", { class: "toolbar", style: { marginBottom: "0" } },
+              h("div", { class: "seg" },
+                ...["15m", "24h", "7d"].map((r) =>
+                  h("button", { class: range === r ? "on" : "", type: "button", onclick: () => { range = r; load(); } }, r))),
+              h("span", { class: "small faint mono", style: { marginRight: "auto" } },
+                cache.updated ? "updated " + cache.updated : ""),
+              autoBtn(),
+              h("button", { class: "btn ghost sm", type: "button", onclick: () => load() }, FG.icons.refresh(), " Refresh")),
+            h("div", { class: "kpi-grid" },
+              kpi("Requests", FG.fmt(req), (perMin >= 100 ? FG.fmt(Math.round(perMin)) : perMin.toFixed(1)) + "/min avg"),
+              kpi("Failed", FG.fmt(errs), errs > 0 ? errRate.toFixed(errRate < 10 ? 1 : 0) + "% error rate" : "zero errors", errs > 0 ? "err" : ""),
+              kpi("Success rate", req > 0 ? (100 - errRate).toFixed(errRate < 10 ? 1 : 0) + "%" : "—", req + " requests served", req > 0 && errRate < 5 ? "ok" : ""),
+              kpi("Input tokens", FG.fmt(inTok), "prompt tokens"),
+              kpi("Output tokens", FG.fmt(outTok), "completion tokens"),
+              kpi("Est. cost", FG.money(cost), inTok + outTok > 0 ? "$" + (cost / ((inTok + outTok) / 1e6)).toFixed(2) + " / 1M tok" : "no pricing set")),
+            chartCard(),
+            h("div", { class: "grid2" }, providerCard(), apiKeysCard()),
+            upstreamCard(),
+            modelsCard(),
+            recentCard()));
       };
 
       const load = async () => {
@@ -426,7 +441,7 @@
           if (gen !== FG.renderGen) return;
           root.innerHTML = "";
           root.append(h("div", { class: "card" },
-            h("p", { class: "muted", style: { margin: "0" } }, "Failed to load dashboard: " + ex.message)));
+            h("p", { class: "error-text", style: { margin: "0" } }, "Failed to load dashboard: " + ex.message)));
           return;
         }
         redraw();
@@ -440,59 +455,104 @@
   };
 
   /* ================= PROVIDERS LIST ================= */
-  const monogram = (name, proto) =>
-    h("div", { class: "pc-icon" },
-      (name || "?").charAt(0).toUpperCase());
+  const monogram = (name) =>
+    h("div", { class: "pc-icon" }, (name || "?").charAt(0).toUpperCase());
 
   FG.pages.providers = {
     title: "Providers",
-    sub: "Upstream providers in OpenAI or Anthropic format. Click a provider to manage its keys and models.",
+    sub: "Upstream providers in OpenAI or Anthropic format. Click a provider to manage keys and models.",
     async render(content) {
       const gen = FG.renderGen;
       const grid = h("div", { class: "provider-grid" });
-      const reload = async () => {
+      const toolbar = h("div", { class: "toolbar" });
+      let allProviders = [];
+      let query = "";
+
+      const drawGrid = () => {
         grid.innerHTML = "";
-        grid.append(h("div", { class: "loading-block", style: { "grid-column": "1/-1" } }, h("span", { class: "spinner" })));
-        const providers = await api.get("/providers");
-        if (gen !== FG.renderGen) return;
-        grid.innerHTML = "";
-        if (!(providers || []).length) {
-          content.querySelector(".toolbar").classList.add("hidden");
+        if (!allProviders.length) {
+          toolbar.classList.add("hidden");
           grid.append(FG.empty("🔌", "Add your first provider",
             "Connect any OpenAI-compatible or Anthropic-compatible upstream to get started.",
-            h("button", { class: "btn primary", onclick: addModal }, FG.icons.plus(), " Add provider")));
+            h("button", { class: "btn primary", type: "button", onclick: addModal }, FG.icons.plus(), " Add provider")));
           return;
         }
-        for (const { provider: p, keys } of providers) {
-          const active = keys.filter((k) => k.status === "active").length;
-          const cooling = keys.filter((k) => k.cooldown_remain_ms > 0).length;
+        toolbar.classList.remove("hidden");
+        const q = query.trim().toLowerCase();
+        const filtered = q
+          ? allProviders.filter(({ provider: p }) =>
+              p.name.toLowerCase().includes(q) ||
+              p.base_url.toLowerCase().includes(q) ||
+              p.protocol.toLowerCase().includes(q))
+          : allProviders;
+
+        if (!filtered.length) {
+          grid.append(h("div", { class: "card", style: { gridColumn: "1/-1" } },
+            FG.empty(null, "No matching providers", `No providers match "${query}".`)));
+          return;
+        }
+
+        for (const { provider: p, keys } of filtered) {
+          const active = keys.filter((k) => k.status === "active" && !(k.cooldown_remain_ms > 0)).length;
+          const cooling = keys.filter((k) => k.status === "active" && k.cooldown_remain_ms > 0).length;
           const disabled = keys.filter((k) => k.status === "disabled").length;
           const toggle = h("button", {
-            class: "btn ghost sm", title: p.enabled ? "Disable provider" : "Enable provider",
+            class: "btn ghost sm", type: "button",
+            title: p.enabled ? "Disable provider" : "Enable provider",
             onclick: async (e) => {
               e.stopPropagation();
-              p.enabled = !p.enabled;
-              await api.put("/providers/" + p.id, p);
-              FG.toast(p.enabled ? "Provider enabled" : "Provider disabled", "success");
-              reload();
+              const next = !p.enabled;
+              toggle.disabled = true;
+              try {
+                await api.put("/providers/" + p.id, { ...p, enabled: next });
+                p.enabled = next;
+                FG.toast(p.enabled ? "Provider enabled" : "Provider disabled", "success");
+                reload();
+              } catch (ex) {
+                toggle.disabled = false;
+                FG.toast("Failed: " + ex.message, "error");
+              }
             },
           }, p.enabled ? "Disable" : "Enable");
-          const card = h("div", { class: "provider-card" + (p.enabled ? "" : " disabled"), onclick: () => { location.hash = "#/providers/" + p.id; } },
+          const card = h("div", {
+            class: "provider-card proto-" + (p.protocol === "anthropic" ? "anthropic" : "openai") + (p.enabled ? "" : " disabled"),
+            onclick: () => { location.hash = "#/providers/" + p.id; },
+          },
             h("div", { class: "pc-head" },
-              monogram(p.name, p.protocol),
-              h("div", { style: { minWidth: "0" } },
+              monogram(p.name),
+              h("div", { style: { minWidth: "0", flex: "1" } },
                 h("div", { class: "pc-name" }, p.name),
                 h("div", { class: "pc-url", title: p.base_url }, p.base_url)),
-              h("div", { style: { marginLeft: "auto" } }, FG.protocolChip(p.protocol))),
+              FG.protocolChip(p.protocol)),
             h("div", { class: "pc-badges" },
+              !p.enabled ? FG.badge("provider disabled", "warning") : null,
               FG.badge(active + " active", active ? "success" : "warning"),
               cooling ? FG.badge(cooling + " cooling", "warning") : null,
               disabled ? FG.badge(disabled + " disabled", "") : null),
             h("div", { class: "pc-foot" },
-              h("span", { class: "small faint" }, "keys: " + keys.length),
+              h("span", { class: "small faint mono" },
+                "keys: " + keys.length + (p.max_inflight > 0 ? ` · max ${p.max_inflight}` : "")),
               toggle));
           grid.append(card);
         }
+      };
+
+      const reload = async () => {
+        grid.innerHTML = "";
+        grid.append(h("div", { class: "loading-block", style: { "grid-column": "1/-1" } }, h("span", { class: "spinner" })));
+        try {
+          allProviders = (await api.get("/providers")) || [];
+        } catch (ex) {
+          if (gen !== FG.renderGen) return;
+          grid.innerHTML = "";
+          grid.append(h("div", { class: "card", style: { "grid-column": "1/-1" } },
+            h("p", { class: "error-text", style: { margin: "0" } }, "Failed to load providers: " + ex.message)));
+          return;
+        }
+        if (gen !== FG.renderGen) return;
+        const totalKeys = allProviders.reduce((acc, x) => acc + (x.keys || []).length, 0);
+        summaryEl.textContent = `${allProviders.length} provider${allProviders.length === 1 ? "" : "s"} · ${totalKeys} upstream key${totalKeys === 1 ? "" : "s"}`;
+        drawGrid();
       };
 
       const addModal = () => {
@@ -510,11 +570,11 @@
               modal.overlay.querySelectorAll(".strategy-card").forEach((x) => x.classList.remove("selected"));
               c.classList.add("selected");
             },
-          }, h("div", { class: "s-name" }, h("span", { class: "dot", style: { width: "8px", height: "8px", borderRadius: "50%", background: "var(--muted)", display: "inline-block" } }), title),
+          }, h("div", { class: "s-name" }, FG.protocolChip(p), title),
             h("div", { class: "s-desc" }, desc));
           return c;
         };
-        const save = h("button", { class: "btn primary" }, "Create provider");
+        const save = h("button", { class: "btn primary", type: "button" }, "Create provider");
         save.addEventListener("click", async () => {
           err.hide();
           if (!name.value.trim()) { err.show("Name is required."); return; }
@@ -535,21 +595,28 @@
         });
         const modal = FG.modal("Add provider",
           h("div", null,
-            FG.field("Format", h("div", { class: "strategy-grid", style: { gridTemplateColumns: "1fr 1fr" } },
+            FG.field("Protocol format", h("div", { class: "strategy-grid", style: { gridTemplateColumns: "1fr 1fr" } },
               fmtCard("openai", "OpenAI", "OpenAI-compatible /v1/chat/completions", "https://api.openai.com"),
               fmtCard("anthropic", "Anthropic", "Anthropic Messages API /v1/messages", "https://api.anthropic.com"))),
             FG.field("Name", name),
             FG.field("Base URL", url, "Root of the API, without /v1/chat/completions."),
             FG.field("Auth header override", auth, "Leave empty to use the protocol default (Authorization: Bearer / x-api-key)."),
             err),
-          [h("button", { class: "btn ghost", onclick: () => modal.close() }, "Cancel"), save]);
+          [h("button", { class: "btn ghost", type: "button", onclick: () => modal.close() }, "Cancel"), save]);
       };
+
+      const searchInput = h("input", {
+        class: "input compact", placeholder: "Filter providers…",
+        oninput: (e) => { query = e.target.value; drawGrid(); },
+      });
+      const summaryEl = h("span", { class: "small muted mono", style: { marginLeft: "auto" } }, "");
+      toolbar.append(searchInput, summaryEl);
 
       content.append(
         h("div", { class: "page-head" },
           h("div", null, h("h1", null, "Providers"), h("p", null, FG.pages.providers.sub)),
-          h("div", { class: "page-actions" }, h("button", { class: "btn primary", onclick: addModal }, FG.icons.plus(), " Add provider"))),
-        h("div", { class: "toolbar" }, h("span", { class: "small muted" }, "Providers with at least one active key and model are routable through combos.")),
+          h("div", { class: "page-actions" }, h("button", { class: "btn primary", type: "button", onclick: addModal }, FG.icons.plus(), " Add provider"))),
+        toolbar,
         grid);
       await reload();
       if (gen !== FG.renderGen) return;
@@ -562,7 +629,8 @@
     async render(content, params) {
       const gen = FG.renderGen;
       const id = params[0];
-      const root = h("div");
+      const root = h("div", { class: "dash-stack" });
+
       const load = async () => {
         root.innerHTML = "";
         root.append(h("div", { class: "loading-block" }, h("span", { class: "spinner" })));
@@ -575,7 +643,7 @@
         } catch (ex) {
           root.innerHTML = "";
           root.append(FG.empty("🚫", "Provider not found", "It may have been deleted.",
-            h("button", { class: "btn", onclick: () => { location.hash = "#/providers"; } }, "Back to providers")));
+            h("button", { class: "btn", type: "button", onclick: () => { location.hash = "#/providers"; } }, "Back to providers")));
           return;
         }
         if (gen !== FG.renderGen) return;
@@ -591,65 +659,127 @@
         }
         root.innerHTML = "";
         root.append(headCard(data), keysCard(data), await modelsCard(data));
-        if (gen !== FG.renderGen) return;
       };
 
       /* ---- head ---- */
       const headCard = ({ provider: p, keys }) => {
-        const editBtn = h("button", { class: "btn sm", onclick: () => editModal(p) }, FG.icons.edit(), " Edit");
+        const toggleBtn = h("button", {
+          class: "btn ghost sm", type: "button",
+          onclick: async () => {
+            toggleBtn.disabled = true;
+            try {
+              await api.put("/providers/" + p.id, { ...p, enabled: !p.enabled });
+              FG.toast(!p.enabled ? "Provider enabled" : "Provider disabled", "success");
+              load();
+            } catch (ex) {
+              toggleBtn.disabled = false;
+              FG.toast("Update failed: " + ex.message, "error");
+            }
+          },
+        }, p.enabled ? "Disable" : "Enable");
+        const editBtn = h("button", { class: "btn sm", type: "button", onclick: () => editModal(p) }, FG.icons.edit(), " Edit");
         const delBtn = h("button", {
-          class: "btn sm danger", onclick: async () => {
+          class: "btn sm danger", type: "button", onclick: async () => {
             if (!(await FG.confirm("Delete provider", `Delete "${p.name}" and all its keys? Combos referencing its models will lose those steps.`, "Delete"))) return;
             await api.del("/providers/" + p.id);
             FG.toast("Provider deleted", "success");
             location.hash = "#/providers";
           },
         }, FG.icons.trash(), " Delete");
-        const active = keys.filter((k) => k.status === "active").length;
+        const active = keys.filter((k) => k.status === "active" && !(k.cooldown_remain_ms > 0)).length;
         return h("div", { class: "card" },
-          h("div", { style: { display: "flex", gap: "13px", alignItems: "center" } },
-            monogram(p.name, p.protocol),
-            h("div", { style: { flex: "1", minWidth: "0" } },
-              h("div", { style: { display: "flex", gap: "9px", alignItems: "center" } },
+          h("div", { style: { display: "flex", gap: "14px", alignItems: "center", flexWrap: "wrap" } },
+            monogram(p.name),
+            h("div", { style: { flex: "1", minWidth: "220px" } },
+              h("div", { style: { display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" } },
                 h("h2", null, p.name),
                 FG.protocolChip(p.protocol),
-                p.enabled ? null : FG.badge("disabled", "warning")),
-              h("div", { class: "mono small muted", style: { marginTop: "2px" } }, p.base_url),
-              p.auth_header ? h("div", { class: "small faint" }, "auth: " + p.auth_header) : null),
-            h("div", { style: { display: "flex", gap: "7px" } },
+                p.enabled ? null : FG.badge("disabled", "warning"),
+                p.max_inflight > 0 ? h("span", { class: "chip" }, `max ${p.max_inflight} inflight`) : null),
+              h("div", { class: "mono small muted", style: { marginTop: "3px" } }, p.base_url),
+              p.auth_header ? h("div", { class: "small faint mono", style: { marginTop: "2px" } }, "auth header: " + p.auth_header) : null),
+            h("div", { style: { display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" } },
               FG.badge(active + "/" + keys.length + " keys active", active ? "success" : "warning"),
-              editBtn, delBtn)));
+              toggleBtn, editBtn, delBtn)));
       };
 
       const editModal = (p) => {
         const err = FG.formError();
         const name = h("input", { class: "input", value: p.name });
         const url = h("input", { class: "input mono", value: p.base_url });
-        const concurrency = h("input",{class:"input",type:"number",min:"0",value:p.max_inflight || 0});
-        const auth = h("input", { class: "input", value: p.auth_header || "", placeholder: "empty = protocol default" });
-        const save = h("button", { class: "btn primary" }, "Save");
+        const concurrency = h("input", { class: "input", type: "number", min: "0", value: p.max_inflight || 0 });
+        const auth = h("input", { class: "input mono", value: p.auth_header || "", placeholder: "empty = protocol default" });
+        const save = h("button", { class: "btn primary", type: "button" }, "Save");
         save.addEventListener("click", async () => {
           err.hide();
           if (!name.value.trim() || !url.value.trim()) { err.show("Name and base URL are required."); return; }
+          FG.withSpinner(save, true, "Saving…");
           try {
-            p.max_inflight = Math.max(0,Number(concurrency.value));
-            p.name = name.value.trim(); p.base_url = url.value.trim(); p.auth_header = auth.value.trim();
-            await api.put("/providers/" + p.id, p);
+            const payload = {
+              ...p,
+              max_inflight: Math.max(0, Number(concurrency.value) || 0),
+              name: name.value.trim(),
+              base_url: url.value.trim(),
+              auth_header: auth.value.trim(),
+            };
+            await api.put("/providers/" + p.id, payload);
             FG.toast("Provider updated", "success");
             modal.close();
             load();
-          } catch (ex) { err.show(ex.message); }
+          } catch (ex) {
+            err.show(ex.message);
+            FG.withSpinner(save, false);
+          }
         });
-        const modal = FG.modal("Edit provider",
-          h("div", null, FG.field("Name", name), FG.field("Base URL", url),
-            FG.field("Concurrent requests (0 = unlimited)",concurrency), FG.field("Auth header override", auth), err),
-          [h("button", { class: "btn ghost", onclick: () => modal.close() }, "Cancel"), save]);
+        const modal = FG.modal("Edit provider — " + p.name,
+          h("div", null,
+            FG.field("Name", name),
+            FG.field("Base URL", url),
+            h("div", { class: "grid2" },
+              FG.field("Concurrent requests", concurrency, "0 = unlimited"),
+              FG.field("Auth header override", auth)),
+            err),
+          [h("button", { class: "btn ghost", type: "button", onclick: () => modal.close() }, "Cancel"), save]);
       };
 
       /* ---- keys ---- */
       const keysCard = ({ provider: p, keys }) => {
         const table = h("table", { class: "table" });
-        const checkers = []; // per-row check runners, rebuilt on render
+        const checkers = [];
+
+        const editKeyModal = (k) => {
+          const err = FG.formError();
+          const weight = h("input", { class: "input", type: "number", min: "1", value: k.weight || 1 });
+          const rpm = h("input", { class: "input", type: "number", min: "0", value: k.rpm_limit || 0 });
+          const tpm = h("input", { class: "input", type: "number", min: "0", value: k.tpm_limit || 0 });
+          const save = h("button", { class: "btn primary", type: "button" }, "Save");
+          save.addEventListener("click", async () => {
+            err.hide();
+            FG.withSpinner(save, true, "Saving…");
+            try {
+              await api.put(`/providers/${p.id}/keys/${k.id}`, {
+                weight: Math.max(1, parseInt(weight.value) || 1),
+                rpm_limit: Math.max(0, parseInt(rpm.value) || 0),
+                tpm_limit: Math.max(0, parseInt(tpm.value) || 0),
+              });
+              FG.toast("Key limits updated", "success");
+              modal.close();
+              load();
+            } catch (ex) {
+              err.show(ex.message);
+              FG.withSpinner(save, false);
+            }
+          });
+          const modal = FG.modal("Edit key #" + k.id + (k.name ? " — " + k.name : ""),
+            h("div", null,
+              h("div", { class: "grid3" },
+                FG.field("Weight", weight, "Rotation weight"),
+                FG.field("RPM limit", rpm, "0 = unlimited"),
+                FG.field("TPM limit", tpm, "0 = unlimited")),
+              err),
+            [h("button", { class: "btn ghost", type: "button", onclick: () => modal.close() }, "Cancel"), save]);
+        };
+
         const renderRows = () => {
           checkers.length = 0;
           table.innerHTML = "";
@@ -657,30 +787,44 @@
             h("th", null, "Key"), h("th", null, "Label"), h("th", null, "Status"),
             h("th", { class: "num" }, "Weight"), h("th", { class: "num" }, "RPM"), h("th", { class: "num" }, "TPM"),
             h("th", { class: "num" }, "Calls"), h("th", { class: "num" }, "Errors"), h("th", null, "Last fail"),
-            h("th", { style: { textAlign: "right" } }, "")));
+            h("th", { style: { textAlign: "right" } }, "Actions")));
           if (!keys.length) {
             table.append(h("tr", null, h("td", { colspan: "10" },
               FG.empty("🔑", "No keys yet", "Add one key or paste a whole batch — one per line."))));
             return;
           }
           for (const k of keys) {
-            const cd = FG.cooldownBadge();
-            cd.update(k.cooldown_remain_ms);
-            const statusCell = h("td", null,
-              k.status === "disabled" ? FG.badge("disabled", "") : FG.badge("active", "success"),
-              " ", cd);
+            let statusEl;
+            if (k.status === "disabled") {
+              statusEl = FG.badge("disabled", "");
+              if (k.disabled_reason) statusEl.title = k.disabled_reason;
+            } else if (k.cooldown_remain_ms > 0) {
+              statusEl = FG.cooldownBadge();
+              statusEl.update(k.cooldown_remain_ms);
+            } else {
+              statusEl = FG.badge("active", "success");
+            }
+
             const toggleBtn = h("button", {
-              class: "btn ghost sm",
+              class: "btn ghost sm", type: "button",
               onclick: async () => {
-                await api.put(`/providers/${p.id}/keys/${k.id}`, { status: k.status === "disabled" ? "active" : "disabled" });
-                FG.toast(k.status === "disabled" ? "Key enabled" : "Key disabled", "success");
-                load();
+                toggleBtn.disabled = true;
+                try {
+                  await api.put(`/providers/${p.id}/keys/${k.id}`, { status: k.status === "disabled" ? "active" : "disabled" });
+                  FG.toast(k.status === "disabled" ? "Key enabled" : "Key disabled", "success");
+                  load();
+                } catch (ex) {
+                  toggleBtn.disabled = false;
+                  FG.toast("Failed: " + ex.message, "error");
+                }
               },
             }, k.status === "disabled" ? "Enable" : "Disable");
             const kErr = k.errors || 0;
-            const resEl = h("span", { style: { display: "inline-flex", marginLeft: "6px" } });
-            const checkBtn = h("button", { class: "btn ghost sm", title: "Verify this key against the provider with a lightweight /v1/models call" },
-              FG.icons.play(), " Check");
+            const resEl = h("span", { style: { display: "inline-flex", verticalAlign: "middle", marginRight: "6px" } });
+            const checkBtn = h("button", {
+              class: "btn ghost sm", type: "button",
+              title: "Verify this key against the provider with a lightweight /v1/models call",
+            }, FG.icons.play(), " Check");
             const runCheck = async () => {
               FG.withSpinner(checkBtn, true, "Checking…");
               resEl.innerHTML = "";
@@ -688,11 +832,18 @@
               try {
                 const r = await api.post(`/providers/${p.id}/keys/${k.id}/check`);
                 ok = !!r.ok;
-                resEl.append(ok
-                  ? FG.badge("✓ " + r.status + (r.detail ? " · " + r.detail : "") + " · " + r.latency_ms + "ms", "success", false)
-                  : FG.badge("✗ " + (r.status || "err") + " · " + (r.detail || "failed"), "error", false));
+                const txt = ok
+                  ? `✓ ${r.status} · ${r.latency_ms}ms` + (r.detail ? ` (${r.detail})` : "")
+                  : `✗ ${r.status || "err"} · ${r.detail || "failed"}`;
+                const b = FG.badge(txt, ok ? "success" : "error", false);
+                b.classList.add("clip");
+                b.title = txt;
+                resEl.append(b);
               } catch (ex) {
-                resEl.append(FG.badge("✗ " + ex.message, "error", false));
+                const b = FG.badge("✗ " + ex.message, "error", false);
+                b.classList.add("clip");
+                b.title = ex.message;
+                resEl.append(b);
               }
               FG.withSpinner(checkBtn, false);
               return ok;
@@ -702,18 +853,20 @@
             table.append(h("tr", null,
               h("td", null, keyChip("key #" + k.id)),
               h("td", { class: "muted" }, k.name || "—"),
-              statusCell,
-              h("td", { class: "num" }, k.weight),
-              h("td", { class: "num" }, k.rpm_limit || "∞"),
-              h("td", { class: "num" }, k.tpm_limit || "∞"),
+              h("td", null, statusEl),
+              h("td", { class: "num mono" }, k.weight),
+              h("td", { class: "num mono" }, k.rpm_limit || "∞"),
+              h("td", { class: "num mono" }, k.tpm_limit || "∞"),
               h("td", { class: "num mono" }, FG.fmt(k.calls || 0)),
               h("td", { class: "num mono", style: { color: kErr ? "var(--error)" : null } }, FG.fmt(kErr)),
-              h("td", { class: "small muted" }, k.last_err_ms > 0 ? (k.last_status || "") + " " + FG.timeAgo(k.last_err_ms) : "—"),
+              h("td", { class: "small muted mono" }, k.last_err_ms > 0 ? (k.last_status || "") + " " + FG.timeAgo(k.last_err_ms) : "—"),
               h("td", { style: { textAlign: "right", whiteSpace: "nowrap" } },
-                checkBtn, resEl, " ",
+                resEl,
+                checkBtn, " ",
+                h("button", { class: "btn ghost sm", type: "button", title: "Edit weight & limits", onclick: () => editKeyModal(k) }, FG.icons.edit()), " ",
                 toggleBtn, " ",
                 h("button", {
-                  class: "btn sm danger", onclick: async () => {
+                  class: "btn sm danger", type: "button", title: "Delete key", onclick: async () => {
                     if (!(await FG.confirm("Delete key", "Remove this key from the pool?", "Delete"))) return;
                     await api.del(`/providers/${p.id}/keys/${k.id}`);
                     FG.toast("Key deleted", "success");
@@ -729,17 +882,19 @@
           let mode = "bulk";
           const label = h("input", { class: "input", placeholder: "optional label" });
           const weight = h("input", { class: "input", type: "number", value: "1", min: "1" });
+          const rpm = h("input", { class: "input", type: "number", value: "0", min: "0" });
+          const tpm = h("input", { class: "input", type: "number", value: "0", min: "0" });
           const keyInput = h("input", { class: "input mono", placeholder: "sk-…", autocomplete: "off" });
           const bulk = h("textarea", { class: "textarea", placeholder: "one key per line\nsk-aaa…\nsk-bbb…" });
           const singleWrap = h("div", null, FG.field("API key", keyInput));
           const bulkWrap = h("div", null,
-            FG.field("Keys", bulk, "One key per line. All get the same weight and label."));
-          const tabs = h("div", { style: { display: "flex", gap: "6px", marginBottom: "13px" } },
+            FG.field("Keys", bulk, "One key per line. All keys share the label, weight, and rate limits below."));
+          const tabs = h("div", { class: "form-row", style: { marginBottom: "14px" } },
             h("button", {
-              class: "btn sm primary", onclick: () => { mode = "bulk"; swap(); },
+              class: "btn sm primary", type: "button", onclick: () => { mode = "bulk"; swap(); },
             }, "Bulk import"),
             h("button", {
-              class: "btn sm", onclick: () => { mode = "single"; swap(); },
+              class: "btn sm", type: "button", onclick: () => { mode = "single"; swap(); },
             }, "Single key"));
           const swap = () => {
             tabs.querySelectorAll("button").forEach((b) => b.classList.toggle("primary", false));
@@ -748,7 +903,7 @@
             bulkWrap.classList.toggle("hidden", mode !== "bulk");
           };
           swap();
-          const save = h("button", { class: "btn primary" }, "Add keys");
+          const save = h("button", { class: "btn primary", type: "button" }, "Add keys");
           save.addEventListener("click", async () => {
             err.hide();
             let list = [];
@@ -761,21 +916,28 @@
             }
             FG.withSpinner(save, true, "Adding…");
             try {
-              await api.post(`/providers/${p.id}/keys`, { keys: list, name: label.value.trim(), weight: parseInt(weight.value) || 1 });
+              await api.post(`/providers/${p.id}/keys`, {
+                keys: list,
+                name: label.value.trim(),
+                weight: parseInt(weight.value) || 1,
+                rpm_limit: parseInt(rpm.value) || 0,
+                tpm_limit: parseInt(tpm.value) || 0,
+              });
               FG.toast(list.length + " key(s) added", "success");
               modal.close();
               load();
             } catch (ex) { err.show(ex.message); FG.withSpinner(save, false); }
           });
-          FG.modal("Add API keys — " + p.name,
+          const modal = FG.modal("Add API keys — " + p.name,
             h("div", null, tabs, singleWrap, bulkWrap,
               h("div", { class: "grid2" }, FG.field("Label", label), FG.field("Weight", weight)),
+              h("div", { class: "grid2" }, FG.field("RPM limit", rpm, "0 = unlimited"), FG.field("TPM limit", tpm, "0 = unlimited")),
               err),
-            [h("button", { class: "btn ghost", onclick: () => modal.close() }, "Cancel"), save]);
+            [h("button", { class: "btn ghost", type: "button", onclick: () => modal.close() }, "Cancel"), save]);
         };
 
         const checkAllBtn = h("button", {
-          class: "btn sm", title: "Verify every key against the provider",
+          class: "btn sm", type: "button", title: "Verify every key against the provider",
           onclick: async () => {
             if (!checkers.length) return;
             FG.withSpinner(checkAllBtn, true, "Checking…");
@@ -789,15 +951,15 @@
         }, FG.icons.play(), " Check all");
         return h("div", { class: "card" },
           h("div", { class: "card-title" },
-            h("h3", null, "API keys ", h("span", { class: "faint" }, "(" + keys.length + ")")),
+            h("h3", null, "API keys ", h("span", { class: "faint mono" }, "(" + keys.length + ")")),
             h("div", { class: "side" },
-              checkAllBtn,
-              h("button", { class: "btn sm primary", onclick: addModal }, FG.icons.plus(), " Add keys"))),
+              keys.length ? checkAllBtn : null,
+              h("button", { class: "btn sm primary", type: "button", onclick: addModal }, FG.icons.plus(), " Add keys"))),
           h("div", { class: "table-panel" }, table));
       };
 
       const keyChip = (text) => {
-        const chip = h("button", { class: "chip", style: { cursor: "pointer" }, title: "Click to copy (only the id, never the secret)" },
+        const chip = h("button", { class: "chip", type: "button", style: { cursor: "pointer" }, title: "Click to copy key reference" },
           FG.icons.lock(), " ", text);
         chip.addEventListener("click", () => FG.copy(text, chip));
         return chip;
@@ -807,37 +969,48 @@
       const modelsCard = async ({ provider: p }) => {
         const table = h("table", { class: "table" });
         let models = await api.get(`/providers/${p.id}/models`);
+        let filter = "";
+
         const renderRows = () => {
           table.innerHTML = "";
           table.append(h("tr", null,
-            h("th", null, "Model"), h("th", null, "Provider"),
+            h("th", null, "Model ID"),
             h("th", { class: "num" }, "$ / 1M in"), h("th", { class: "num" }, "$ / 1M out"),
-            h("th", null, "Source"), h("th", { style: { textAlign: "right" } }, "")));
-          if (!models.length) {
-            table.append(h("tr", null, h("td", { colspan: "6" },
-              FG.empty("📦", "No models for this provider", "Fetch the list from the provider, or add one manually."))));
+            h("th", null, "Source"), h("th", { style: { textAlign: "right" } }, "Actions")));
+          const q = filter.trim().toLowerCase();
+          const shown = q ? models.filter((m) => m.name.toLowerCase().includes(q)) : models;
+          if (!shown.length) {
+            table.append(h("tr", null, h("td", { colspan: "5" },
+              models.length
+                ? FG.empty(null, "No matching models", `No models match "${filter}".`)
+                : FG.empty("📦", "No models for this provider", "Fetch the list from the provider, or add one manually."))));
             return;
           }
-          for (const m of models) {
-            const inPrice = h("input", { class: "input", style: { width: "76px", textAlign: "right" }, type: "number", step: "0.01", min: "0", value: m.input_price });
-            const outPrice = h("input", { class: "input", style: { width: "76px", textAlign: "right" }, type: "number", step: "0.01", min: "0", value: m.output_price });
+          for (const m of shown) {
+            const inPrice = h("input", { class: "input compact mono", style: { width: "86px", textAlign: "right" }, type: "number", step: "0.01", min: "0", value: m.input_price });
+            const outPrice = h("input", { class: "input compact mono", style: { width: "86px", textAlign: "right" }, type: "number", step: "0.01", min: "0", value: m.output_price });
             const savePrice = async () => {
               const body = { ...m, input_price: parseFloat(inPrice.value) || 0, output_price: parseFloat(outPrice.value) || 0 };
               delete body.created_at;
-              await api.put("/models/" + m.id, body);
-              FG.toast("Price saved for " + m.name, "success");
+              try {
+                await api.put("/models/" + m.id, body);
+                m.input_price = body.input_price;
+                m.output_price = body.output_price;
+                FG.toast("Price saved for " + m.name, "success");
+              } catch (ex) {
+                FG.toast("Save failed: " + ex.message, "error");
+              }
             };
             inPrice.addEventListener("change", savePrice);
             outPrice.addEventListener("change", savePrice);
             table.append(h("tr", null,
-              h("td", { class: "mono" }, m.name),
-              h("td", { class: "muted" }, p.name),
+              h("td", { class: "mono", style: { fontWeight: "600" } }, m.name),
               h("td", { class: "num" }, inPrice),
               h("td", { class: "num" }, outPrice),
               h("td", null, FG.badge(m.source, m.source === "fetched" ? "info" : "", false)),
               h("td", { style: { textAlign: "right" } },
                 h("button", {
-                  class: "btn sm danger", onclick: async () => {
+                  class: "btn sm danger", type: "button", title: "Delete model", onclick: async () => {
                     if (!(await FG.confirm("Delete model", `Delete "${m.name}"? Combos using it will drop this step.`, "Delete"))) return;
                     await api.del("/models/" + m.id);
                     FG.toast("Model deleted", "success");
@@ -848,7 +1021,7 @@
         };
 
         const fetchBtn = h("button", {
-          class: "btn sm primary", onclick: async () => {
+          class: "btn sm primary", type: "button", onclick: async () => {
             FG.withSpinner(fetchBtn, true, "Fetching…");
             try {
               const r = await api.post(`/providers/${p.id}/models/fetch`);
@@ -861,38 +1034,47 @@
         const addModal = () => {
           const err = FG.formError();
           const name = h("input", { class: "input mono", placeholder: "the model id this provider expects" });
-          const save = h("button", { class: "btn primary" }, "Add model");
+          const save = h("button", { class: "btn primary", type: "button" }, "Add model");
           save.addEventListener("click", async () => {
             err.hide();
             if (!name.value.trim()) { err.show("Model name is required."); return; }
+            FG.withSpinner(save, true, "Adding…");
             try {
               await api.post("/models", { name: name.value.trim(), provider_id: p.id, enabled: true });
               FG.toast("Model added", "success");
               modal.close();
               load();
-            } catch (ex) { err.show(ex.message); }
+            } catch (ex) { err.show(ex.message); FG.withSpinner(save, false); }
           });
           const modal = FG.modal("Add model — " + p.name,
             h("div", null,
               FG.field("Model name", name, "The upstream model id, e.g. gpt-4o or claude-sonnet-4-5."),
               err),
-            [h("button", { class: "btn ghost", onclick: () => modal.close() }, "Cancel"), save]);
+            [h("button", { class: "btn ghost", type: "button", onclick: () => modal.close() }, "Cancel"), save]);
         };
         renderRows();
 
+        const searchEl = models.length > 5
+          ? h("input", {
+              class: "input compact", style: { width: "200px" }, placeholder: "Filter models…",
+              oninput: (e) => { filter = e.target.value; renderRows(); },
+            })
+          : null;
+
         return h("div", { class: "card" },
           h("div", { class: "card-title" },
-            h("h3", null, "Models"),
-            h("div", { style: { display: "flex", gap: "7px" } },
+            h("h3", null, "Models", h("span", { class: "faint mono" }, " (" + models.length + ")")),
+            h("div", { class: "side" },
+              searchEl,
               fetchBtn,
-              h("button", { class: "btn sm", onclick: addModal }, FG.icons.plus(), " Add model"))),
+              h("button", { class: "btn sm", type: "button", onclick: addModal }, FG.icons.plus(), " Add model"))),
           h("div", { class: "table-panel" }, table));
       };
 
       await load();
       if (gen !== FG.renderGen) return;
       content.append(
-        h("a", { class: "backlink", href: "#/providers" }, "← Providers"),
+        h("a", { class: "backlink", href: "#/providers" }, "← Back to Providers"),
         root);
     },
   };
@@ -900,7 +1082,7 @@
   /* ================= COMBOS ================= */
   FG.pages.combos = {
     title: "Combos",
-    sub: "A combo routes a public model name to a set of providers and API keys under one strategy.",
+    sub: "A combo routes a public model name to a sequence of providers and API keys under one strategy.",
     async render(content) {
       const gen = FG.renderGen;
       const list = h("div");
@@ -918,19 +1100,26 @@
       const provName = (id) => { const p = (providers || []).find((x) => x.provider.id === id); return p ? p.provider.name : "#" + id; };
       const modelName = (id) => { const m = (models || []).find((x) => x.id === id); return m ? m.name : "#" + id; };
 
-      const stepChips = (c) => (c.steps || []).map((st) => {
-        const keys = (st.key_ids || []).length
-          ? ` ${st.key_ids.length} key${st.key_ids.length > 1 ? "s" : ""}`
-          : " all keys";
-        return h("span", { class: "chip" },
-          provName(st.provider_id), " / ", modelName(st.model_id),
-          st.weight > 1 ? ` ×${st.weight}` : "",
-          h("span", { class: "faint" }, keys));
-      });
+      const stepChips = (c) => {
+        const out = [];
+        const steps = c.steps || [];
+        steps.forEach((st, idx) => {
+          if (idx > 0) out.push(h("span", { class: "combo-step-arrow" }, "→"));
+          const keys = (st.key_ids || []).length
+            ? ` · ${st.key_ids.length} key${st.key_ids.length > 1 ? "s" : ""}`
+            : " · all keys";
+          out.push(h("span", { class: "chip" },
+            provName(st.provider_id), " / ", modelName(st.model_id),
+            st.weight > 1 ? ` ×${st.weight}` : "",
+            st.tier > 0 ? ` · T${st.tier}` : "",
+            h("span", { class: "faint" }, keys)));
+        });
+        return out;
+      };
 
       const testModal = async (c) => {
         const bodyEl = h("div", { class: "loading-block" }, h("span", { class: "spinner" }));
-        const operation = h("select", { class: "select" }, ...["chat", "responses", "embeddings", "count_tokens"].map(op => h("option", { value: op }, op)));
+        const operation = h("select", { class: "select" }, ...["chat", "responses", "embeddings", "count_tokens"].map((op) => h("option", { value: op }, op)));
         FG.modal("Test plan — " + c.name, h("div", null, FG.field("Operation", operation), bodyEl), null, { wide: true });
         let revision = 0;
         const refresh = async () => {
@@ -943,17 +1132,17 @@
             bodyEl.append(
               h("p", { class: "small muted", style: { marginTop: "0" } },
                 `Candidate order for ${r.combo.strategy}, up to ${r.combo.max_attempts} attempts.`),
-              h("div", { class: "table-wrap" }, h("table", { class: "table" },
+              h("div", { class: "table-panel" }, h("table", { class: "table" },
                 h("tr", null, h("th", null, "#"), h("th", null, "Model"), h("th", null, "Provider"),
                   h("th", null, "Keys"), h("th", { class: "num" }, "Weight"), h("th", { class: "num" }, "Latency EWMA"), h("th", null, "Health")),
                 ...r.plan.map((s, i) => h("tr", null,
-                  h("td", null, h("span", { class: "idx", style: { display: "inline-grid", width: "22px", height: "22px", borderRadius: "6px", background: "var(--surface-3)", placeItems: "center", fontSize: "11.5px" } }, i + 1)),
+                  h("td", null, h("span", { class: "idx", style: { display: "inline-grid", width: "22px", height: "22px", borderRadius: "2px", border: "1px solid var(--border-strong)", background: "var(--surface-2)", placeItems: "center", fontSize: "11px", fontFamily: "var(--mono)", fontWeight: "700" } }, i + 1)),
                   h("td", { class: "mono" }, s.model),
-                  h("td", { class: "muted" }, s.provider, " ", FG.badge(s.protocol, s.protocol === "anthropic" ? "info" : "success", false)),
-                  h("td", { class: "mono" }, s.keys, " · ", s.key_policy, " · tier ", s.tier),
-                  h("td", { class: "num" }, s.weight),
+                  h("td", { class: "muted" }, s.provider, " ", FG.protocolChip(s.protocol)),
+                  h("td", { class: "mono small" }, s.keys, " · ", s.key_policy, " · tier ", s.tier),
+                  h("td", { class: "num mono" }, s.weight),
                   h("td", { class: "num mono" }, s.ewma_ttfb_ms > 0 ? Math.round(s.ewma_ttfb_ms) + "ms" : "—"),
-                  h("td", null, s.unavailable ? FG.badge(s.unavailable,"warning") : FG.badge(s.keys_active + " ok", s.keys_active ? "success" : "error"), " ", s.keys_cooled ? FG.badge(s.keys_cooled + " unavailable", "warning") : null))))));
+                  h("td", null, s.unavailable ? FG.badge(s.unavailable, "warning") : FG.badge(s.keys_active + " ok", s.keys_active ? "success" : "error"), " ", s.keys_cooled ? FG.badge(s.keys_cooled + " cooled", "warning") : null))))));
           } catch (ex) {
             bodyEl.innerHTML = "";
             bodyEl.append(h("p", { class: "error-text" }, ex.message));
@@ -972,13 +1161,27 @@
           strategy: existing ? existing.strategy : "failover",
           max_attempts: existing ? existing.max_attempts : 3,
           timeout_ms: existing ? existing.timeout_ms : 300000,
-          steps: existing ? (existing.steps || []).map((s) => ({ ...s, key_ids: s.key_ids || [] })) : [],
+          sticky_ttl_s: existing ? (existing.sticky_ttl_s || 600) : 600,
+          steps: existing ? (existing.steps || []).map((s) => ({
+            ...s,
+            key_ids: Array.isArray(s.key_ids) ? [...s.key_ids] : [],
+            key_policy: s.key_policy || "weighted",
+            tier: s.tier || 0,
+            weight: s.weight || 1,
+          })) : [],
         };
 
         const nameIn = h("input", { class: "input mono", placeholder: "e.g. main-gpt4o", value: draft.name });
         const servesIn = h("input", { class: "input mono", placeholder: 'public model name or pattern like "gpt-*"', value: draft.serves });
-        const attemptsIn = h("input", { class: "input", type: "number", min: "1", max: "10", value: draft.max_attempts });
-        const timeoutIn = h("input", { class: "input", type: "number", min: "1000", step: "1000", value: draft.timeout_ms });
+        const attemptsIn = h("input", { class: "input mono", type: "number", min: "1", max: "10", value: draft.max_attempts });
+        const timeoutIn = h("input", { class: "input mono", type: "number", min: "1000", step: "1000", value: draft.timeout_ms });
+        const stickyIn = h("input", { class: "input mono", type: "number", min: "10", step: "30", value: draft.sticky_ttl_s });
+        const stickyField = FG.field("Sticky TTL (seconds)", stickyIn, "Session pin duration (X-Session-ID).");
+
+        const syncStickyVis = () => {
+          stickyField.classList.toggle("hidden", draft.strategy !== "sticky");
+        };
+        syncStickyVis();
 
         const strategyGrid = h("div", { class: "strategy-grid" });
         const renderStrategies = () => {
@@ -986,7 +1189,7 @@
           for (const [name, desc] of Object.entries(FG.strategyDescriptions)) {
             strategyGrid.append(h("div", {
               class: "strategy-card" + (name === draft.strategy ? " selected" : ""),
-              onclick: () => { draft.strategy = name; renderStrategies(); },
+              onclick: () => { draft.strategy = name; renderStrategies(); syncStickyVis(); },
             },
               h("div", { class: "s-name" }, FG.strategyBadge(name)),
               h("div", { class: "s-desc" }, desc)));
@@ -999,41 +1202,79 @@
 
         const providerOptions = (sel) => {
           sel.innerHTML = "";
-          sel.append(h("option", { value: 0 }, "— provider —"));
+          sel.append(h("option", { value: 0 }, "— select provider —"));
           for (const p of providers) sel.append(h("option", { value: p.provider.id }, p.provider.name));
         };
 
         const keyCheckboxes = (st, pid) => {
-          const wrap = h("div", { class: "key-picks" });
+          const wrap = h("div", { class: "step-keys-wrap" });
           const p = providers.find((x) => x.provider.id === pid);
           if (!p || !p.keys.length) {
-            wrap.append(h("span", { class: "small faint" }, "no keys on this provider"));
+            wrap.append(h("span", { class: "small faint" }, pid ? "No keys configured on this provider." : "Select a provider to choose keys."));
             return wrap;
           }
-          const all = h("label", { class: "key-pick" },
-            h("input", { type: "checkbox", checked: (st.key_ids || []).length === 0 ? "" : null }),
-            h("span", null, "all keys"));
-          const allBox = all.querySelector("input");
+
+          const validKeyIDs = new Set(p.keys.map((k) => k.id));
+          st.key_ids = (st.key_ids || []).filter((kid) => validKeyIDs.has(kid));
+
+          const head = h("div", { class: "step-keys-head" });
+          const titleEl = h("span", null, "Key scope");
+          const summaryEl = h("span", { class: "step-keys-summary" });
+          head.append(titleEl, summaryEl);
+
+          const picks = h("div", { class: "key-picks" });
+          const allBox = h("input", { type: "checkbox" });
+          const allLabel = h("label", { class: "key-pick" }, allBox, h("span", null, "All keys"));
+          const keyItems = [];
+
+          const syncUI = () => {
+            const selectedCount = st.key_ids.length;
+            const isAll = selectedCount === 0;
+            allBox.checked = isAll;
+            allLabel.classList.toggle("selected", isAll);
+            for (const item of keyItems) {
+              const on = !isAll && st.key_ids.includes(item.id);
+              item.box.checked = on;
+              item.label.classList.toggle("selected", on);
+            }
+            summaryEl.textContent = isAll
+              ? `All keys (${p.keys.length} available)`
+              : `${selectedCount} of ${p.keys.length} selected`;
+          };
+
           allBox.addEventListener("change", () => {
-            if (allBox.checked) { st.key_ids = []; renderSteps(); }
+            if (allBox.checked) {
+              st.key_ids = [];
+            } else {
+              // Unchecking "All keys" switches to explicit selection of all current keys so user can uncheck specific ones
+              if (p.keys.length > 0) {
+                st.key_ids = p.keys.map((k) => k.id);
+              }
+            }
+            syncUI();
           });
-          wrap.append(all);
+          picks.append(allLabel);
+
           for (const k of p.keys) {
-            const lab = h("label", { class: "key-pick" },
-              h("input", { type: "checkbox", checked: (st.key_ids || []).includes(k.id) ? "" : null }),
-              h("span", null, "#" + k.id + (k.name ? " " + k.name : ""), " ", FG.badge(k.status, k.status === "active" ? "success" : "", false)));
-            const box = lab.querySelector("input");
+            const box = h("input", { type: "checkbox" });
+            const label = h("label", { class: "key-pick" },
+              box,
+              h("span", null, "#" + k.id + (k.name ? " " + k.name : "")),
+              k.status !== "active" ? FG.badge(k.status, "", false) : null);
             box.addEventListener("change", () => {
               if (box.checked) {
                 st.key_ids = [...new Set([...(st.key_ids || []), k.id])];
-                allBox.checked = false;
               } else {
                 st.key_ids = (st.key_ids || []).filter((x) => x !== k.id);
-                if (st.key_ids.length === 0) { allBox.checked = true; }
               }
+              syncUI();
             });
-            wrap.append(lab);
+            keyItems.push({ id: k.id, box, label });
+            picks.append(label);
           }
+
+          syncUI();
+          wrap.append(head, picks);
           return wrap;
         };
 
@@ -1064,36 +1305,61 @@
             });
             modelSel.addEventListener("change", () => { st.model_id = parseInt(modelSel.value) || 0; });
 
-            const w = h("input", { class: "input", type: "number", min: "1", value: st.weight, style: { width: "64px" }, onchange: (e) => { st.weight = parseInt(e.target.value) || 1; } });
-            const policy = h("select", {class:"select", onchange:(e)=>{st.key_policy=e.target.value;}},
-              h("option",{value:"weighted"},"Weighted rotation"),h("option",{value:"ordered"},"First available"));
-            policy.value=st.key_policy || "weighted";
-            const tier = h("input",{class:"input",type:"number",min:"0",value:st.tier || 0,onchange:(e)=>{st.tier=Number(e.target.value);}});
-            const up = h("button", { class: "arrow-btn", disabled: i === 0 ? "" : null, onclick: () => { [draft.steps[i - 1], draft.steps[i]] = [draft.steps[i], draft.steps[i - 1]]; renderSteps(); } }, FG.icons.arrowUp());
-            const down = h("button", { class: "arrow-btn", disabled: i === draft.steps.length - 1 ? "" : null, onclick: () => { [draft.steps[i + 1], draft.steps[i]] = [draft.steps[i], draft.steps[i + 1]]; renderSteps(); } }, FG.icons.arrowDown());
+            const w = h("input", {
+              class: "input compact mono", type: "number", min: "1", value: st.weight || 1,
+              onchange: (e) => { st.weight = Math.max(1, parseInt(e.target.value) || 1); },
+            });
+            const policy = h("select", {
+              class: "select",
+              onchange: (e) => { st.key_policy = e.target.value; },
+            },
+              h("option", { value: "weighted" }, "Weighted rotation"),
+              h("option", { value: "ordered" }, "First available"));
+            policy.value = st.key_policy || "weighted";
+            const tier = h("input", {
+              class: "input compact mono", type: "number", min: "0", value: st.tier || 0,
+              onchange: (e) => { st.tier = Math.max(0, Number(e.target.value) || 0); },
+            });
+            const up = h("button", {
+              class: "arrow-btn", type: "button", title: "Move up",
+              disabled: i === 0,
+              onclick: () => { [draft.steps[i - 1], draft.steps[i]] = [draft.steps[i], draft.steps[i - 1]]; renderSteps(); },
+            }, FG.icons.arrowUp());
+            const down = h("button", {
+              class: "arrow-btn", type: "button", title: "Move down",
+              disabled: i === draft.steps.length - 1,
+              onclick: () => { [draft.steps[i + 1], draft.steps[i]] = [draft.steps[i], draft.steps[i + 1]]; renderSteps(); },
+            }, FG.icons.arrowDown());
+            const removeBtn = h("button", {
+              class: "arrow-btn", type: "button", title: "Remove step",
+              style: { color: "var(--error)" },
+              onclick: () => { draft.steps.splice(i, 1); renderSteps(); },
+            }, FG.icons.x());
+
             stepList.append(h("div", { class: "step-row" },
-              h("span", { class: "idx" }, i + 1),
-              h("div", { class: "grow" },
-                h("div", { class: "form-row" }, provSel, modelSel),
-                keyCheckboxes(st, st.provider_id),
-                h("div",{class:"form-row"},FG.field("Key selection",policy),FG.field("Tier (0 first)",tier))),
-              FG.field("", w),
-              up, down,
-              h("button", { class: "btn ghost sm", onclick: () => { draft.steps.splice(i, 1); renderSteps(); }, title: "Remove" }, FG.icons.x())));
+              h("div", { class: "step-head" },
+                h("span", { class: "idx" }, i + 1),
+                h("div", { class: "step-selects" }, provSel, modelSel),
+                h("div", { class: "step-actions" }, up, down, removeBtn)),
+              keyCheckboxes(st, st.provider_id),
+              h("div", { class: "step-params" },
+                FG.field("Key selection", policy, null, true),
+                FG.field("Tier (0 first)", tier, null, true),
+                FG.field("Step weight", w, null, true))));
           });
         };
         renderSteps();
 
         const addStepBtn = h("button", {
-          class: "btn sm", onclick: () => {
-            const st = { provider_id: 0, model_id: 0, key_ids: [], weight: 1 };
+          class: "btn sm", type: "button", onclick: () => {
+            const st = { provider_id: 0, model_id: 0, key_ids: [], weight: 1, key_policy: "weighted", tier: 0 };
             if (providers.length) st.provider_id = providers[0].provider.id;
             draft.steps.push(st);
             renderSteps();
           },
         }, FG.icons.plus(), " Add step");
 
-        const save = h("button", { class: "btn primary" }, isEdit ? "Save changes" : "Create combo");
+        const save = h("button", { class: "btn primary", type: "button" }, isEdit ? "Save changes" : "Create combo");
         save.addEventListener("click", async () => {
           err.hide();
           if (!nameIn.value.trim()) { err.show("Name is required."); return; }
@@ -1101,12 +1367,20 @@
           if (!draft.steps.length) { err.show("Add at least one step."); return; }
           if (draft.steps.some((s) => !s.provider_id || !s.model_id)) { err.show("Every step needs a provider and a model."); return; }
           const body = {
-            name: nameIn.value.trim(), serves: servesIn.value.trim(), strategy: draft.strategy,
-            enabled: isEdit ? existing.enabled : true, sticky_ttl_s: isEdit ? existing.sticky_ttl_s : 600,
-            max_attempts: parseInt(attemptsIn.value) || 3, timeout_ms: parseInt(timeoutIn.value) || 300000,
+            name: nameIn.value.trim(),
+            serves: servesIn.value.trim(),
+            strategy: draft.strategy,
+            enabled: isEdit ? existing.enabled : true,
+            sticky_ttl_s: parseInt(stickyIn.value) || 600,
+            max_attempts: parseInt(attemptsIn.value) || 3,
+            timeout_ms: parseInt(timeoutIn.value) || 300000,
             steps: draft.steps.map((s) => ({
-              provider_id: s.provider_id, model_id: s.model_id,
-              key_ids: s.key_ids || [], weight: s.weight || 1, key_policy: s.key_policy || "weighted", tier:s.tier || 0,
+              provider_id: s.provider_id,
+              model_id: s.model_id,
+              key_ids: s.key_ids || [],
+              weight: s.weight || 1,
+              key_policy: s.key_policy || "weighted",
+              tier: s.tier || 0,
             })),
           };
           FG.withSpinner(save, true, isEdit ? "Saving…" : "Creating…");
@@ -1125,16 +1399,17 @@
               FG.field("Name", nameIn),
               FG.field("Serves (public model)", servesIn, "Clients request this name. Patterns like gpt-* match any prefix.")),
             h("div", { class: "divider" }),
-            FG.field("Strategy", strategyGrid),
+            FG.field("Routing strategy", strategyGrid),
             h("div", { class: "divider" }),
-            FG.field("Steps (order matters for failover / fill_first)", stepList),
+            FG.field("Execution steps", stepList),
             h("div", { class: "form-row", style: { marginBottom: "4px" } }, addStepBtn),
             h("div", { class: "divider" }),
-            h("div", { class: "grid2" },
+            h("div", { class: "grid3" },
               FG.field("Max attempts", attemptsIn, "Across steps and keys."),
-              FG.field("Total request timeout (ms)", timeoutIn)),
+              FG.field("Request timeout (ms)", timeoutIn),
+              stickyField),
             err),
-          [h("button", { class: "btn ghost", onclick: () => modal.close() }, "Cancel"), save],
+          [h("button", { class: "btn ghost", type: "button", onclick: () => modal.close() }, "Cancel"), save],
           { wide: true });
       };
 
@@ -1142,45 +1417,50 @@
         list.innerHTML = "";
         if (!(combos || []).length) {
           list.append(FG.empty("🧩", "No combos", "A combo maps a public model name to providers, keys, and a routing strategy.",
-            h("button", { class: "btn primary", onclick: () => builder(null) }, FG.icons.plus(), " Create combo")));
+            h("button", { class: "btn primary", type: "button", onclick: () => builder(null) }, FG.icons.plus(), " Create combo")));
           return;
         }
         for (const c of combos) {
           const toggle = h("button", {
-            class: "btn ghost sm", onclick: async () => {
-              c.enabled = !c.enabled;
-              await api.put("/combos/" + c.id, c);
-              FG.toast(c.enabled ? "Combo enabled" : "Combo disabled", "success");
-              load();
+            class: "btn ghost sm", type: "button", onclick: async () => {
+              toggle.disabled = true;
+              try {
+                await api.put("/combos/" + c.id, { ...c, enabled: !c.enabled });
+                FG.toast(!c.enabled ? "Combo enabled" : "Combo disabled", "success");
+                load();
+              } catch (ex) {
+                toggle.disabled = false;
+                FG.toast("Failed: " + ex.message, "error");
+              }
             },
           }, c.enabled ? "Disable" : "Enable");
-          list.append(h("div", { class: "card", style: { padding: "14px 16px" } },
-            h("div", { style: { display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" } },
-              h("span", { class: "mono", style: { fontWeight: "700", fontSize: "14px" } }, c.name),
+          list.append(h("div", { class: "card combo-card" },
+            h("div", { class: "combo-head" },
+              h("span", { class: "mono", style: { fontWeight: "700", fontSize: "14.5px" } }, c.name),
               FG.badge("serves " + c.serves, "info"),
               FG.strategyBadge(c.strategy),
               c.enabled ? null : FG.badge("disabled", "warning"),
-              h("span", { class: "small faint" }, `max ${c.max_attempts} attempts`),
-              h("div", { style: { marginLeft: "auto", display: "flex", gap: "6px" } },
-                h("button", { class: "btn sm", onclick: () => testModal(c) }, FG.icons.play(), " Test"),
-                h("button", { class: "btn sm", onclick: () => builder(c) }, FG.icons.edit(), " Edit"),
+              h("span", { class: "small faint mono" }, `max ${c.max_attempts} attempts · ${Math.round((c.timeout_ms || 300000) / 1000)}s timeout`),
+              h("div", { style: { marginLeft: "auto", display: "flex", gap: "6px", flexWrap: "wrap" } },
+                h("button", { class: "btn sm", type: "button", onclick: () => testModal(c) }, FG.icons.play(), " Test"),
+                h("button", { class: "btn sm", type: "button", onclick: () => builder(c) }, FG.icons.edit(), " Edit"),
                 toggle,
                 h("button", {
-                  class: "btn sm danger", onclick: async () => {
+                  class: "btn sm danger", type: "button", title: "Delete combo", onclick: async () => {
                     if (!(await FG.confirm("Delete combo", `Delete "${c.name}"? Clients requesting "${c.serves}" will get 404s.`, "Delete"))) return;
                     await api.del("/combos/" + c.id);
                     FG.toast("Combo deleted", "success");
                     load();
                   },
                 }, FG.icons.trash()))),
-            h("div", { style: { display: "flex", gap: "6px", flexWrap: "wrap", marginTop: "10px" } }, stepChips(c))));
+            h("div", { class: "combo-steps" }, stepChips(c))));
         }
       };
 
       content.append(
         h("div", { class: "page-head" },
           h("div", null, h("h1", null, "Combos"), h("p", null, FG.pages.combos.sub)),
-          h("div", { class: "page-actions" }, h("button", { class: "btn primary", onclick: () => builder(null) }, FG.icons.plus(), " Create combo"))),
+          h("div", { class: "page-actions" }, h("button", { class: "btn primary", type: "button", onclick: () => builder(null) }, FG.icons.plus(), " Create combo"))),
         list);
       await load();
       if (gen !== FG.renderGen) return;
@@ -1196,46 +1476,69 @@
       const panel = h("div", { class: "table-panel" });
       let combos = [];
 
-      const flowHint = h("div", { class: "card", style: { display: "flex", alignItems: "center", gap: "9px", padding: "12px 16px", flexWrap: "wrap", marginBottom: "14px" } },
-        h("span", { class: "chip" }, "your app"),
-        h("span", { class: "faint" }, "→"),
-        h("span", { class: "chip" }, FG.icons.keys(), " API key"),
-        h("span", { class: "faint" }, "→"),
-        h("span", { class: "chip" }, "fastgateway"),
-        h("span", { class: "faint" }, "→"),
-        h("span", { class: "chip" }, "providers"),
-        h("span", { class: "small muted", style: { marginLeft: "8px" } }, "Base URL for clients:"),
-        h("code", null, "http://your-host:8080/v1/chat/completions"));
+      const endpointUrl = location.origin + "/v1/chat/completions";
+      const copyUrlBtn = h("button", {
+        class: "btn ghost sm", type: "button",
+        onclick: () => FG.copy(endpointUrl, copyUrlBtn),
+      }, FG.icons.copy(), " Copy URL");
 
-      const createModal = () => {
+      const flowHint = h("div", { class: "card flow-banner" },
+        h("div", { class: "flow-chain" },
+          h("span", { class: "chip" }, "your app"),
+          h("span", { class: "faint" }, "→"),
+          h("span", { class: "chip accent" }, FG.icons.keys(), " API key"),
+          h("span", { class: "faint" }, "→"),
+          h("span", { class: "chip" }, "fastgateway"),
+          h("span", { class: "faint" }, "→"),
+          h("span", { class: "chip" }, "providers")),
+        h("div", { style: { display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" } },
+          h("span", { class: "small muted" }, "Endpoint:"),
+          h("code", { class: "chip" }, endpointUrl),
+          copyUrlBtn));
+
+      const keyModal = (existing) => {
+        const isEdit = !!existing;
         const err = FG.formError();
-        const name = h("input", { class: "input", placeholder: "e.g. my-app, ci-pipeline" });
-        const rpm = h("input", { class: "input", type: "number", min: "0", placeholder: "0 = unlimited" });
-        const tpm = h("input", { class: "input", type: "number", min: "0", placeholder: "0 = unlimited" });
-        const quota = h("input", { class: "input", type: "number", min: "0", placeholder: "0 = unlimited" });
+        const name = h("input", { class: "input", placeholder: "e.g. my-app, ci-pipeline", value: existing ? existing.name : "" });
+        const rpm = h("input", { class: "input mono", type: "number", min: "0", placeholder: "0 = unlimited", value: existing ? existing.rpm_limit : "" });
+        const tpm = h("input", { class: "input mono", type: "number", min: "0", placeholder: "0 = unlimited", value: existing ? existing.tpm_limit : "" });
+        const quota = h("input", { class: "input mono", type: "number", min: "0", placeholder: "0 = unlimited", value: existing ? existing.quota_tokens : "" });
         const comboSel = h("select", { class: "select" },
           h("option", { value: "0" }, "auto (route by requested model)"),
           (combos || []).map((c) => h("option", { value: c.id }, `${c.name} (serves ${c.serves})`)));
-        const allowed = h("textarea", { class: "textarea", style: { minHeight: "70px" }, placeholder: "one model per line — empty allows all" });
-        const save = h("button", { class: "btn primary" }, "Create key");
+        comboSel.value = String(existing ? (existing.default_combo_id || 0) : 0);
+        const allowed = h("textarea", {
+          class: "textarea", style: { minHeight: "76px" },
+          placeholder: "one model per line — empty allows all",
+          value: existing ? (existing.allowed_models || []).join("\n") : "",
+        });
+        const save = h("button", { class: "btn primary", type: "button" }, isEdit ? "Save changes" : "Create key");
         save.addEventListener("click", async () => {
           err.hide();
           if (!name.value.trim()) { err.show("Name is required."); return; }
-          FG.withSpinner(save, true, "Creating…");
+          FG.withSpinner(save, true, isEdit ? "Saving…" : "Creating…");
+          const payload = {
+            name: name.value.trim(),
+            rpm_limit: parseInt(rpm.value) || 0,
+            tpm_limit: parseInt(tpm.value) || 0,
+            quota_tokens: parseInt(quota.value) || 0,
+            default_combo_id: parseInt(comboSel.value) || 0,
+            allowed_models: allowed.value.split("\n").map((s) => s.trim()).filter(Boolean),
+          };
           try {
-            const r = await api.post("/endpoint-keys", {
-              name: name.value.trim(),
-              rpm_limit: parseInt(rpm.value) || 0, tpm_limit: parseInt(tpm.value) || 0,
-              quota_tokens: parseInt(quota.value) || 0,
-              default_combo_id: parseInt(comboSel.value) || 0,
-              allowed_models: allowed.value.split("\n").map((s) => s.trim()).filter(Boolean),
-            });
-            modal.close();
-            secretModal(r.key, r.endpoint.name);
+            if (isEdit) {
+              await api.put("/endpoint-keys/" + existing.id, payload);
+              FG.toast("API key updated", "success");
+              modal.close();
+            } else {
+              const r = await api.post("/endpoint-keys", payload);
+              modal.close();
+              secretModal(r.key, r.endpoint.name);
+            }
             load();
           } catch (ex) { err.show(ex.message); FG.withSpinner(save, false); }
         });
-        const modal = FG.modal("Create API key",
+        const modal = FG.modal(isEdit ? "Edit API key — " + existing.name : "Create API key",
           h("div", null,
             FG.field("Name", name),
             h("div", { class: "grid3" },
@@ -1243,25 +1546,26 @@
             FG.field("Default combo", comboSel, "Pins all requests from this key to one combo. Leave on auto to route by model name."),
             FG.field("Allowed models", allowed, "Empty = all public models."),
             err),
-          [h("button", { class: "btn ghost", onclick: () => modal.close() }, "Cancel"), save]);
+          [h("button", { class: "btn ghost", type: "button", onclick: () => modal.close() }, "Cancel"), save]);
       };
 
       const secretModal = (key, name) => {
         const input = h("input", { class: "input", readonly: "", value: key, onclick: (e) => e.target.select() });
-        const copyBtn = h("button", { class: "btn primary", onclick: () => FG.copy(key, copyBtn) }, FG.icons.copy(), " Copy");
+        const copyBtn = h("button", { class: "btn primary", type: "button", onclick: () => FG.copy(key, copyBtn) }, FG.icons.copy(), " Copy");
         const modal = FG.modal("API key created",
           h("div", { class: "secret-box" },
             h("div", { class: "warn" }, FG.icons.lock(), ` Copy and store "${name}" now — it won't be shown again.`),
             h("div", { class: "secret-row" }, input, copyBtn)),
-          [h("button", { class: "btn", onclick: () => modal.close() }, "Done")]);
+          [h("button", { class: "btn", type: "button", onclick: () => modal.close() }, "Done")]);
       };
 
       const load = async () => {
-        const [keys, combos, stats] = await Promise.all([
+        const [keys, fetchedCombos, stats] = await Promise.all([
           api.get("/endpoint-keys"),
           api.get("/combos"),
           api.get("/stats?range=24h").catch(() => null),
         ]);
+        combos = fetchedCombos || [];
         const usage = {};
         for (const u of (stats && stats.by_endpoint) || []) {
           usage[u.endpoint_id] = u;
@@ -1270,25 +1574,30 @@
         panel.innerHTML = "";
         if (!(keys || []).length) {
           panel.append(FG.empty("🔑", "No API keys", "Create a key and point your apps at the gateway's /v1 endpoints.",
-            h("button", { class: "btn primary", onclick: createModal }, FG.icons.plus(), " Create API key")));
+            h("button", { class: "btn primary", type: "button", onclick: () => keyModal(null) }, FG.icons.plus(), " Create API key")));
           return;
         }
-        const comboName = (id) => { const c = (combos || []).find((x) => x.id === id); return c ? c.name : null; };
+        const comboName = (id) => { const c = combos.find((x) => x.id === id); return c ? c.name : null; };
         panel.append(h("table", { class: "table" },
           h("tr", null, h("th", null, "Name"), h("th", null, "Key"), h("th", null, "Routing"),
-            h("th", null, "Limits"), h("th", { class: "num" }, "24h usage"), h("th", null, "Quota"), h("th", null, "Status"), h("th", { style: { textAlign: "right" } }, "")),
+            h("th", null, "Limits"), h("th", { class: "num" }, "24h usage"), h("th", { class: "num" }, "Quota"), h("th", null, "Status"), h("th", { style: { textAlign: "right" } }, "Actions")),
           ...keys.map((k) => {
-            const cd = h("td");
             const toggleBtn = h("button", {
-              class: "btn ghost sm", onclick: async () => {
-                await api.put("/endpoint-keys/" + k.id, { enabled: !k.enabled });
-                FG.toast(k.enabled ? "Key disabled" : "Key enabled", "success");
-                load();
+              class: "btn ghost sm", type: "button", onclick: async () => {
+                toggleBtn.disabled = true;
+                try {
+                  await api.put("/endpoint-keys/" + k.id, { enabled: !k.enabled });
+                  FG.toast(k.enabled ? "Key disabled" : "Key enabled", "success");
+                  load();
+                } catch (ex) {
+                  toggleBtn.disabled = false;
+                  FG.toast("Failed: " + ex.message, "error");
+                }
               },
             }, k.enabled ? "Disable" : "Enable");
             return h("tr", null,
               h("td", { style: { fontWeight: "600" } }, k.name),
-              h("td", null, h("span", { class: "chip", title: "full key only available at creation" }, FG.icons.lock(), " ", k.key_prefix + "…")),
+              h("td", null, h("span", { class: "chip", title: "Full key only available at creation" }, FG.icons.lock(), " ", k.key_prefix + "…")),
               h("td", null, k.default_combo_id
                 ? FG.badge("→ " + (comboName(k.default_combo_id) || "#" + k.default_combo_id), "info")
                 : FG.badge("auto", "", false),
@@ -1297,18 +1606,19 @@
                 h("span", { class: "small mono" }, `rpm ${k.rpm_limit || "∞"} · tpm ${k.tpm_limit || "∞"}`)),
               h("td", { class: "num small mono" }, (() => {
                 const u = usage[k.id];
-                if (!u || !u.requests) return h("span", { class: "faint" }, "-");
+                if (!u || !u.requests) return h("span", { class: "faint" }, "—");
                 return h("span", null,
                   FG.fmt(u.requests) + " req",
                   u.errors ? h("span", { style: { color: "var(--error)" } }, " · " + FG.fmt(u.errors) + " fail") : null,
                   h("span", { class: "faint" }, " · " + FG.fmt(u.input_tokens + u.output_tokens) + " tok"));
               })()),
-              h("td", null, FG.quotaBar(k.quota_used_tokens, k.quota_tokens)),
+              h("td", { class: "num" }, FG.quotaBar(k.quota_used_tokens, k.quota_tokens)),
               h("td", null, k.enabled ? FG.badge("active", "success") : FG.badge("disabled", "")),
               h("td", { style: { textAlign: "right", whiteSpace: "nowrap" } },
+                h("button", { class: "btn ghost sm", type: "button", title: "Edit key", onclick: () => keyModal(k) }, FG.icons.edit()), " ",
                 toggleBtn, " ",
                 h("button", {
-                  class: "btn sm danger", onclick: async () => {
+                  class: "btn sm danger", type: "button", title: "Delete key", onclick: async () => {
                     if (!(await FG.confirm("Delete API key", `Apps using "${k.name}" will immediately lose access. Delete?`, "Delete"))) return;
                     await api.del("/endpoint-keys/" + k.id);
                     FG.toast("Key deleted", "success");
@@ -1321,7 +1631,7 @@
       content.append(
         h("div", { class: "page-head" },
           h("div", null, h("h1", null, "API Keys"), h("p", null, FG.pages.keys.sub)),
-          h("div", { class: "page-actions" }, h("button", { class: "btn primary", onclick: createModal }, FG.icons.plus(), " Create API key"))),
+          h("div", { class: "page-actions" }, h("button", { class: "btn primary", type: "button", onclick: () => keyModal(null) }, FG.icons.plus(), " Create API key"))),
         flowHint,
         panel);
       await load();

@@ -28,10 +28,11 @@ FG.h = (tag, props, ...children) => {
   const { h } = FG;
 
   /* ---------- icons (inline SVG, 15px, stroke) ---------- */
-  const icon = (d, extra) => {
+  const icon = (d, extra, size) => {
     const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    const sz = String(size || 15);
     svg.setAttribute("viewBox", "0 0 24 24");
-    svg.setAttribute("width", "15"); svg.setAttribute("height", "15");
+    svg.setAttribute("width", sz); svg.setAttribute("height", sz);
     svg.setAttribute("fill", "none"); svg.setAttribute("stroke", "currentColor");
     svg.setAttribute("stroke-width", "1.9"); svg.setAttribute("stroke-linecap", "round");
     svg.setAttribute("stroke-linejoin", "round");
@@ -44,8 +45,9 @@ FG.h = (tag, props, ...children) => {
     }
     return svg;
   };
-  const mk = (d, extra) => () => icon(d, extra);
+  const mk = (d, extra, size) => () => icon(d, extra, size);
   FG.icons = {
+    logo: mk("M13 2L3 14h9l-1 8 10-12h-9l1-8z", null, 17),
     dashboard: mk("M3 12h7M3 6h13M3 18h10", ["M17 15l3 3-3 3"]),
     providers: mk("M12 2 3 7v10l9 5 9-5V7z", ["M3 7l9 5 9-5", "M12 12v10"]),
     combos: mk("M4 6h7M4 12h13M4 18h7", ["M15 4l4 2-4 2", "M17 10l4 2-4 2"]),
@@ -65,7 +67,9 @@ FG.h = (tag, props, ...children) => {
     play: mk("M6 4l14 8-14 8z"),
     lock: mk("M5 11h14v10H5z", ["M8 11V7a4 4 0 0 1 8 0v4"]),
     eye: mk("M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z", ["M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z"]),
+    eyeOff: mk("M17.94 17.94A10.07 10.07 0 0 1 12 19c-7 0-10-7-10-7a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 10 7 10 7a18.5 18.5 0 0 1-2.16 3.19", ["M1 1l22 22", "M14.12 14.12a3 3 0 1 1-4.24-4.24"]),
     menu: mk("M3 6h18M3 12h18M3 18h18"),
+    search: mk("M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16z", ["M21 21l-4.35-4.35"]),
   };
 
   /* ---------- badge ---------- */
@@ -74,22 +78,33 @@ FG.h = (tag, props, ...children) => {
       withDot !== false ? h("span", { class: "dot" }) : null, text);
 
   FG.cooldownBadge = () => {
-    const b = h("span", { class: "badge cooldown" });
+    const b = h("span", { class: "badge cooldown hidden" });
     let timer = null;
     b.update = (remainMS) => {
       if (timer) { clearInterval(timer); timer = null; }
       if (remainMS > 0) {
+        b.classList.remove("hidden");
         const end = Date.now() + remainMS;
         const tick = () => {
           const s = Math.max(0, Math.round((end - Date.now()) / 1000));
-          if (s <= 0) { clearInterval(timer); timer = null; b.remove(); return; }
+          if (s <= 0) {
+            clearInterval(timer); timer = null;
+            b.textContent = "";
+            b.classList.add("hidden");
+            b.remove();
+            return;
+          }
           const m = Math.floor(s / 60);
           b.textContent = "";
-          b.append(FG.icons.clock(), " " + (m > 0 ? `${m}m ${String(s % 60).padStart(2, "0")}s` : `${s}s`));
+          b.append(FG.icons.clock(), " cooling " + (m > 0 ? `${m}m ${String(s % 60).padStart(2, "0")}s` : `${s}s`));
         };
         tick();
         timer = setInterval(tick, 1000);
-      } else b.remove();
+      } else {
+        b.textContent = "";
+        b.classList.add("hidden");
+        b.remove();
+      }
     };
     b.cleanup = () => { if (timer) clearInterval(timer); };
     return b;
@@ -103,8 +118,15 @@ FG.h = (tag, props, ...children) => {
   /* ---------- strategy badge colors ---------- */
   FG.strategyBadge = (name) => {
     const colors = {
-      failover: "info", fill_first: "info", round_robin: "success", weighted: "warning",
-      random: "warning", least_used: "success", latency: "info", cost: "success", sticky: "info",
+      failover: "info",
+      fill_first: "purple",
+      round_robin: "success",
+      weighted: "warning",
+      random: "warning",
+      least_used: "success",
+      latency: "info",
+      cost: "success",
+      sticky: "purple",
     };
     return h("span", { class: "badge " + (colors[name] || "") }, h("span", { class: "dot" }), name);
   };
@@ -124,15 +146,21 @@ FG.h = (tag, props, ...children) => {
   /* ---------- modal ---------- */
   FG.modal = (title, bodyEl, footEl, opts) => {
     const root = document.getElementById("modal-root");
-    const close = () => { overlay.remove(); if (opts && opts.onClose) opts.onClose(); };
+    const onKey = (e) => { if (e.key === "Escape") close(); };
+    const close = () => {
+      document.removeEventListener("keydown", onKey);
+      overlay.remove();
+      if (opts && opts.onClose) opts.onClose();
+    };
+    document.addEventListener("keydown", onKey);
     const overlay = h("div", { class: "modal-overlay", onclick: (e) => { if (e.target === overlay) close(); } },
       h("div", { class: "modal" + ((opts && opts.wide) ? " wide" : "") },
         h("div", { class: "modal-head" },
           h("h2", null, title),
-          h("button", { class: "x-btn", onclick: close }, FG.icons.x())),
+          h("button", { class: "x-btn", type: "button", onclick: close }, FG.icons.x())),
         h("div", { class: "modal-body" }, bodyEl),
         footEl ? h("div", { class: "modal-foot" }, footEl.map((f) =>
-          typeof f === "object" && f.stretch ? h("div", { class: "stretch" }) : f)) : null));
+          f && typeof f === "object" && f.stretch ? h("div", { class: "stretch" }) : f)) : null));
     root.append(overlay);
     return { close, overlay };
   };
@@ -153,8 +181,8 @@ FG.h = (tag, props, ...children) => {
     modal = FG.modal(title,
       h("p", { class: "muted", style: { margin: "0" } }, message),
       [
-        h("button", { class: "btn ghost", onclick: () => done(false) }, "Cancel"),
-        h("button", { class: "btn danger", onclick: () => done(true) }, actionLabel || "Delete"),
+        h("button", { class: "btn ghost", type: "button", onclick: () => done(false) }, "Cancel"),
+        h("button", { class: "btn danger", type: "button", onclick: () => done(true) }, actionLabel || "Delete"),
       ]);
   });
 
@@ -169,15 +197,15 @@ FG.h = (tag, props, ...children) => {
     }
     if (btn) {
       const old = btn.innerHTML;
-      btn.innerHTML = ""; btn.append(FG.icons.check, " Copied");
+      btn.innerHTML = ""; btn.append(FG.icons.check(), " Copied");
       setTimeout(() => { btn.innerHTML = old; }, 1400);
     }
   };
 
   /* ---------- form helpers ---------- */
-  FG.field = (labelText, inputEl, hint) =>
-    h("div", { class: "field" },
-      h("label", null, labelText),
+  FG.field = (labelText, inputEl, hint, tight) =>
+    h("div", { class: "field" + (tight ? " tight" : "") },
+      labelText ? h("label", null, labelText) : null,
       inputEl,
       hint ? h("div", { class: "hint" }, hint) : null);
 
@@ -190,24 +218,27 @@ FG.h = (tag, props, ...children) => {
 
   FG.withSpinner = (btn, busy, labelBusy) => {
     if (busy) {
-      btn.dataset.label = btn.innerHTML;
+      if (!btn.dataset.label) btn.dataset.label = btn.innerHTML;
       btn.disabled = true;
       btn.innerHTML = "";
       btn.append(h("span", { class: "spinner" }), " ", labelBusy || "Working…");
     } else {
       btn.disabled = false;
-      btn.innerHTML = btn.dataset.label || btn.innerHTML;
+      if (btn.dataset.label) {
+        btn.innerHTML = btn.dataset.label;
+        delete btn.dataset.label;
+      }
     }
   };
 
   FG.quotaBar = (used, total) => {
-    if (!total) return h("span", { class: "faint small" }, "no quota");
+    if (!total) return h("span", { class: "faint small" }, "unlimited");
     const pct = Math.min(100, (used / total) * 100);
     const cls = pct >= 100 ? "full" : pct >= 80 ? "warn" : "";
-    return h("div", { style: { display: "flex", alignItems: "center", gap: "8px" } },
+    return h("div", { style: { display: "flex", alignItems: "center", gap: "8px", justifyContent: "flex-end" } },
       h("div", { class: "quota-bar", title: `${FG.fmt(used)} / ${FG.fmt(total)}` },
         h("div", { class: cls, style: { width: pct + "%" } })),
-      h("span", { class: "small muted mono" }, `${Math.floor(pct)}%`));
+      h("span", { class: "small muted mono tabular" }, `${Math.floor(pct)}%`));
   };
 
   FG.fmt = (n) => {
@@ -222,7 +253,7 @@ FG.h = (tag, props, ...children) => {
 
   FG.empty = (glyph, title, text, cta) =>
     h("div", { class: "empty" },
-      h("div", { class: "glyph" }, glyph),
+      glyph ? h("div", { class: "glyph" }, glyph) : null,
       h("h3", null, title),
       h("p", null, text),
       cta || null);
