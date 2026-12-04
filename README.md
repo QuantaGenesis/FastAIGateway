@@ -32,9 +32,12 @@ If you set `listen` in `config.yaml`, use that port.
 ### Routing providers through proxies
 
 Define proxies under **Proxies** as full URLs — `http://proxy.corp:8080`,
-`socks5://user:pass@10.0.0.5:1080` — then open a provider and assign one or
-more to its **Egress proxy pool**. Every upstream call for that provider
-(inference, key checks, model discovery) goes through the pool:
+`socks5://user:pass@10.0.0.5:1080`, `socks4://host:1080` — or paste a whole
+list with **Import list** (one URL per line; each line imports independently
+with an automatic name, and duplicates or invalid lines are reported per
+line). Then open a provider and assign one or more to its **Egress proxy
+pool**. Every upstream call for that provider (inference, key checks, model
+discovery) goes through the pool:
 
 - members rotate round-robin per request;
 - a proxy that fails to connect gets an escalating cooldown and is skipped;

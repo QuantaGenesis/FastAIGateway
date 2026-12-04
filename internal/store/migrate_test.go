@@ -72,6 +72,43 @@ func TestV2ConfigDefaultsAndReopen(t *testing.T) {
 	if err = s.DeleteProxy(px.ID); err != nil {
 		t.Fatal(err)
 	}
+	// scheme-CHECK upgrade: force the pre-socks4 table shape, then reopen.
+	// SQLite cannot ALTER a CHECK, so migrate must rebuild the table and
+	// preserve rows.
+	oldShape := `DROP TABLE proxies`
+	if _, err = s.db.Exec(oldShape); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.db.Exec(`CREATE TABLE proxies (
+		id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+		scheme TEXT NOT NULL CHECK(scheme IN ('http','https','socks5','socks5h')),
+		host TEXT NOT NULL,
+		url_encrypted BLOB NOT NULL,
+		skip_tls_verify INTEGER NOT NULL DEFAULT 0,
+		enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.db.Exec(`INSERT INTO proxies(name,scheme,host,url_encrypted,skip_tls_verify,enabled,created_at)
+		VALUES('legacy','socks5','127.0.0.1:1080',X'00',0,1,0)`); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pxs, err = s.ListProxies()
+	if err != nil || len(pxs) != 1 || pxs[0].Name != "legacy" || pxs[0].Scheme != "socks5" {
+		t.Fatalf("CHECK rebuild lost rows: %+v %v", pxs, err)
+	}
+	s4 := Proxy{Name: "s4", Scheme: "socks4", Host: "10.0.0.1:1080", URLEncrypted: []byte("socks4://10.0.0.1:1080"), Enabled: true}
+	if err = s.CreateProxy(&s4); err != nil {
+		t.Fatalf("socks4 insert must pass the upgraded CHECK: %v", err)
+	}
+	s4a := Proxy{Name: "s4a", Scheme: "socks4a", Host: "10.0.0.2:1080", URLEncrypted: []byte("socks4a://10.0.0.2:1080"), Enabled: true}
+	if err = s.CreateProxy(&s4a); err != nil {
+		t.Fatalf("socks4a insert must pass the upgraded CHECK: %v", err)
+	}
 	cs, err := s.ListCombos()
 	if err != nil || len(cs) != 1 || len(cs[0].Steps) != 1 {
 		t.Fatalf("combos %+v %v", cs, err)

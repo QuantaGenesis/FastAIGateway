@@ -21,6 +21,9 @@ func TestParse(t *testing.T) {
 		{name: "socks5 default port", in: "socks5://10.0.0.5", want: "socks5://10.0.0.5:1080"},
 		{name: "socks5h with port", in: "socks5h://host.example:1080", want: "socks5h://host.example:1080"},
 		{name: "socks5 with credentials", in: "socks5://user:pass@10.0.0.5:1080", want: "socks5://user:pass@10.0.0.5:1080"},
+		{name: "socks4 default port", in: "socks4://45.74.31.41", want: "socks4://45.74.31.41:1080"},
+		{name: "socks4 with port", in: "socks4://183.106.215.208:1080", want: "socks4://183.106.215.208:1080"},
+		{name: "socks4a with port", in: "SOCKS4A://proxy.example:9050", want: "socks4a://proxy.example:9050"},
 		{name: "http with credentials", in: "http://u:p@127.0.0.1:3128", want: "http://u:p@127.0.0.1:3128"},
 		{name: "ipv6 host", in: "http://[::1]:8080", want: "http://[::1]:8080"},
 		{name: "trailing slash ok", in: "http://proxy.internal:8080/", want: "http://proxy.internal:8080"},
@@ -66,11 +69,11 @@ func TestParse(t *testing.T) {
 }
 
 func TestClientRejectsUnsupportedScheme(t *testing.T) {
-	u, err := Parse("socks4://proxy.internal")
+	u, err := Parse("socks4x://proxy.internal")
 	if err == nil || u != nil {
-		t.Fatal("socks4 must be rejected by Parse")
+		t.Fatal("socks4x must be rejected by Parse")
 	}
-	if _, err := Client(&url.URL{Scheme: "socks4", Host: "x:1"}, false); err == nil {
+	if _, err := Client(&url.URL{Scheme: "socks4x", Host: "x:1"}, false); err == nil {
 		t.Fatal("Client must reject an unsupported scheme")
 	}
 }

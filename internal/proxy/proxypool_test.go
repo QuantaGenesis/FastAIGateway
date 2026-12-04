@@ -247,7 +247,152 @@ func (s *socks5Server) serve(c net.Conn) {
 	io.Copy(c, up)
 }
 
+// ---- minimal SOCKS4/4a server ----
+
+type socks4Server struct {
+	ln     net.Listener
+	user   string // when non-empty, userid must match
+	conns  atomic.Int64
+	sawUID atomic.Value // string
+	sawDst atomic.Value // string: target host as received (IP or hostname)
+}
+
+func startSOCKS4(t *testing.T, requireUser string) *socks4Server {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &socks4Server{ln: ln, user: requireUser}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go s.serve(c)
+		}
+	}()
+	t.Cleanup(func() { ln.Close() })
+	return s
+}
+
+func (s *socks4Server) addr() string { return s.ln.Addr().String() }
+
+// readUntilNull reads a NUL-terminated field one byte at a time.
+func readUntilNull(c net.Conn) (string, error) {
+	var b []byte
+	one := make([]byte, 1)
+	for {
+		if _, err := io.ReadFull(c, one); err != nil {
+			return "", err
+		}
+		if one[0] == 0 {
+			return string(b), nil
+		}
+		b = append(b, one[0])
+	}
+}
+
+func (s *socks4Server) serve(c net.Conn) {
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(5 * time.Second))
+	// request: VN CD DSTPORT DSTIP USERID\0 [4a: HOSTNAME\0]
+	hdr, err := readN(c, 4)
+	if err != nil || hdr[0] != 4 || hdr[1] != 1 {
+		c.Write([]byte{0, 91, 0, 0, 0, 0, 0, 0})
+		return
+	}
+	ip, err := readN(c, 4)
+	if err != nil {
+		return
+	}
+	uid, err := readUntilNull(c)
+	if err != nil {
+		return
+	}
+	s.sawUID.Store(uid)
+	host := net.IP(ip).String()
+	if ip[0] == 0 && ip[1] == 0 && ip[2] == 0 && ip[3] != 0 { // SOCKS4a marker
+		if host, err = readUntilNull(c); err != nil {
+			return
+		}
+	}
+	s.sawDst.Store(host)
+	if s.user != "" && uid != s.user {
+		c.Write([]byte{0, 93, 0, 0, 0, 0, 0, 0}) // userid mismatch
+		return
+	}
+	port := int(hdr[2])<<8 | int(hdr[3])
+	up, err := net.Dial("tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+	if err != nil {
+		c.Write([]byte{0, 91, 0, 0, 0, 0, 0, 0})
+		return
+	}
+	defer up.Close()
+	s.conns.Add(1)
+	if _, err := c.Write([]byte{0, 90, 0, 0, 0, 0, 0, 0}); err != nil { // granted
+		return
+	}
+	c.SetDeadline(time.Time{})
+	go io.Copy(up, c)
+	io.Copy(c, up)
+}
+
 // ---- tests ----
+
+func TestUpstreamThroughSOCKS4(t *testing.T) {
+	h := newHarness(t)
+	up, _ := stubOpenAI(t, nil)
+	s4 := startSOCKS4(t, "")
+	p := h.addProvider("socks4ed", up.URL, "openai", "k1")
+	m := h.addModel("um", p.ID)
+	h.addCombo("c", "svc", "failover", store.ComboStep{ProviderID: p.ID, ModelID: m.ID})
+	proxy := h.addProxy("s4", "socks4://"+s4.addr())
+	h.setProviderProxies(p, proxy.ID)
+	key := h.addEndpoint("e", 0, 0, 0)
+	gs := h.serve()
+
+	resp, body := h.post(gs, "/v1/chat/completions", key,
+		`{"model":"svc","messages":[{"role":"user","content":"hi"}]}`)
+	if resp.StatusCode != 200 {
+		t.Fatalf("expected 200 through socks4, got %d: %s", resp.StatusCode, body)
+	}
+	if s4.conns.Load() == 0 {
+		t.Fatal("the socks4 server never saw a connection")
+	}
+	// the provider base URL is a literal IPv4: no client-side DNS needed
+	if got, _ := s4.sawDst.Load().(string); got == "" || net.ParseIP(got) == nil {
+		t.Fatalf("socks4 must forward a resolved IPv4 target, got %q", got)
+	}
+}
+
+func TestUpstreamThroughSOCKS4aHostname(t *testing.T) {
+	h := newHarness(t)
+	up, _ := stubOpenAI(t, nil)
+	s4 := startSOCKS4(t, "proxyuser")
+	// a hostname target: socks4a must carry it to the proxy (marker form),
+	// and the userid must come from the URL credentials
+	p := h.addProvider("socks4aed", strings.Replace(up.URL, "127.0.0.1", "localhost", 1), "openai", "k1")
+	m := h.addModel("um", p.ID)
+	h.addCombo("c", "svc", "failover", store.ComboStep{ProviderID: p.ID, ModelID: m.ID})
+	proxy := h.addProxy("s4a", "socks4a://proxyuser@"+s4.addr())
+	h.setProviderProxies(p, proxy.ID)
+	key := h.addEndpoint("e", 0, 0, 0)
+	gs := h.serve()
+
+	resp, body := h.post(gs, "/v1/chat/completions", key,
+		`{"model":"svc","messages":[{"role":"user","content":"hi"}]}`)
+	if resp.StatusCode != 200 {
+		t.Fatalf("expected 200 through socks4a, got %d: %s", resp.StatusCode, body)
+	}
+	if got, _ := s4.sawDst.Load().(string); got != "localhost" {
+		t.Fatalf("socks4a must send the hostname through the proxy, got %q", got)
+	}
+	if got, _ := s4.sawUID.Load().(string); got != "proxyuser" {
+		t.Fatalf("socks4 userid = %q, want proxyuser", got)
+	}
+}
 
 func TestUpstreamThroughHTTPProxy(t *testing.T) {
 	h := newHarness(t)

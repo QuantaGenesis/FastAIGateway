@@ -155,6 +155,101 @@ func TestProxyCRUDAndViews(t *testing.T) {
 	doReq(t, mux, "POST", "/proxies", `{"name":"x","url":"http://h"}`, false, 401)
 }
 
+const userProxyList = "socks5://45.74.31.41:6461\n" +
+	"http://8.211.195.173:4145\n" +
+	"socks4://183.106.215.208:1080\n" +
+	"socks5://98.178.72.21:10919\n" +
+	"https://93.115.174.1:1080\n"
+
+func TestBulkCreateProxies(t *testing.T) {
+	_, st, mux := newTestAdmin(t)
+
+	// first import: every line of the list is valid and new
+	rec := doReq(t, mux, "POST", "/proxies/bulk",
+		`{"urls":`+strconv.Quote(userProxyList)+`}`, true, 200)
+	var res struct {
+		Created    []store.Proxy `json:"created"`
+		Duplicates []string      `json:"duplicates"`
+		Failed     []struct {
+			Line  int    `json:"line"`
+			URL   string `json:"url"`
+			Error string `json:"error"`
+		} `json:"failed"`
+	}
+	if json.Unmarshal(rec.Body.Bytes(), &res) != nil {
+		t.Fatalf("bad response: %s", rec.Body.String())
+	}
+	if len(res.Created) != 5 || len(res.Duplicates) != 0 || len(res.Failed) != 0 {
+		t.Fatalf("created=%d dup=%d failed=%d, want 5/0/0 (%s)", len(res.Created), len(res.Duplicates), len(res.Failed), rec.Body.String())
+	}
+	byScheme := map[string]bool{}
+	for _, p := range res.Created {
+		byScheme[p.Scheme] = true
+		if p.Name == "" || p.URLEncrypted != nil || !p.Enabled || p.SkipTLSVerify {
+			t.Fatalf("unexpected created row: %+v", p)
+		}
+	}
+	for _, s := range []string{"socks5", "http", "socks4", "https"} {
+		if !byScheme[s] {
+			t.Fatalf("scheme %s missing from import: %+v", s, byScheme)
+		}
+	}
+	rows, _ := st.ListProxies()
+	if len(rows) != 5 {
+		t.Fatalf("registry holds %d proxies, want 5", len(rows))
+	}
+
+	// re-import: everything is now an exact duplicate
+	rec = doReq(t, mux, "POST", "/proxies/bulk",
+		`{"urls":`+strconv.Quote(userProxyList)+`}`, true, 200)
+	json.Unmarshal(rec.Body.Bytes(), &res)
+	if len(res.Created) != 0 || len(res.Duplicates) != 5 || len(res.Failed) != 0 {
+		t.Fatalf("re-import: created=%d dup=%d failed=%d, want 0/5/0", len(res.Created), len(res.Duplicates), len(res.Failed))
+	}
+
+	// mixed list: invalid line reported with its physical line number,
+	// blanks ignored, existing line reported as duplicate
+	mixed := "socks5://10.0.0.1:1080\n" +
+		"\n" +
+		"ftp://bad.example:21\n" +
+		"not a url\n" +
+		"socks5://45.74.31.41:6461\n"
+	rec = doReq(t, mux, "POST", "/proxies/bulk", `{"urls":`+strconv.Quote(mixed)+`}`, true, 200)
+	json.Unmarshal(rec.Body.Bytes(), &res)
+	if len(res.Created) != 1 || res.Created[0].Name != "socks5-10.0.0.1:1080" {
+		t.Fatalf("mixed import created=%+v", res.Created)
+	}
+	if len(res.Duplicates) != 1 || res.Duplicates[0] != "socks5://45.74.31.41:6461" {
+		t.Fatalf("mixed import duplicates=%v", res.Duplicates)
+	}
+	if len(res.Failed) != 2 {
+		t.Fatalf("mixed import failed=%+v", res.Failed)
+	}
+	if res.Failed[0].Line != 3 || res.Failed[1].Line != 4 {
+		t.Fatalf("failures must carry physical line numbers, got %+v", res.Failed)
+	}
+
+	// same address, different credentials: imported with a name suffix
+	rec = doReq(t, mux, "POST", "/proxies/bulk",
+		`{"urls":"socks5://user:pass@45.74.31.41:6461"}`, true, 200)
+	json.Unmarshal(rec.Body.Bytes(), &res)
+	if len(res.Created) != 1 || res.Created[0].Name != "socks5-45.74.31.41:6461-2" {
+		t.Fatalf("same-address import must use a name suffix, got %+v", res.Created)
+	}
+
+	// the imported socks4 row is fully functional in the registry
+	rows, _ = st.ListProxies()
+	for _, p := range rows {
+		if p.Scheme == "socks4" && p.Host != "183.106.215.208:1080" {
+			t.Fatalf("socks4 row malformed: %+v", p)
+		}
+	}
+
+	doReq(t, mux, "POST", "/proxies/bulk", `{"urls":""}`, true, 400)
+	doReq(t, mux, "POST", "/proxies/bulk", `{"urls":"   \n \n"}`, true, 400)
+	doReq(t, mux, "POST", "/proxies/bulk", `{"urls":"x"}`, false, 401)
+}
+
 func TestProxyCheck(t *testing.T) {
 	_, _, mux := newTestAdmin(t)
 	// the "proxy" is a plain http server: Go's transport sends absolute-form

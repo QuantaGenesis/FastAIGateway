@@ -5,11 +5,14 @@ with multi-proxy pools, derived from a survey of three production systems.
 
 ## 1. Goal
 
-Operators must be able to route **upstream provider requests** (the gateway's
+- Operators must be able to route **upstream provider requests** (the gateway's
 outbound calls to OpenAI/Anthropic-compatible providers) through configurable
 network proxies:
 
-- define any number of named proxies (HTTP, HTTPS, SOCKS5) with credentials,
+- define any number of named proxies (HTTP, HTTPS, SOCKS5, SOCKS4) with
+  credentials,
+- **paste a whole list at once** (one URL per line); each line is imported
+  independently with an auto-generated name, with per-line reporting,
 - assign an **ordered pool of one or more proxies to a provider**; requests to
   that provider are sent through the pool,
 - rotate across pool members without restart, and recover automatically when a
@@ -41,8 +44,9 @@ Design choices taken from each:
   `socks5(h)` proxies install a `golang.org/x/net/proxy` dialer as
   `Transport.DialContext` and leave `Transport.Proxy` nil.
 - **From OmniRoute**: a central registry of named proxies, pools assigned to
-  providers, round-robin rotation with a monotonic cursor, and failure-driven
-  liveness (passive, not probed).
+  providers, round-robin rotation with a monotonic cursor, failure-driven
+  liveness (passive, not probed), and bulk import with a per-request line
+  limit (their bulk schema is parameterized by an operator setting).
 - **From Bifrost**: the provider as the assignment scope. FastAIGateway has no
   accounts or per-request scopes, and its snapshot already groups clients,
   keys, and models under providers — a provider-level pool is the natural
@@ -81,6 +85,34 @@ ALTER TABLE providers ADD COLUMN proxy_ids TEXT NOT NULL DEFAULT '[]';
   `golang.org/x/net/proxy` performs proxy-side resolution for SOCKS5 either
   way, but the two spellings are kept distinct so operators can port existing
   curl/new-api configuration verbatim.
+- `socks4` and `socks4a` are supported because proxy lists in the wild still
+  contain them. `golang.org/x/net` implements only SOCKS5, so the egress
+  package carries a small SOCKS4/4a dialer (§5). Scheme support is enforced
+  by a CHECK constraint on `proxies.scheme`; since SQLite cannot ALTER a
+  CHECK, databases created before socks4 support are rebuilt in place by
+  `upgradeProxiesSchemes` (copy, drop, rename — the same pattern as
+  `repairComboStepsFK`).
+
+### Bulk import
+
+`POST /admin/api/proxies/bulk` takes a raw `{urls}` text block, one proxy URL
+per line, plus the `skip_tls_verify` flag applied to the whole batch.
+Semantics, chosen for paste-a-list ergonomics:
+
+- **Partial success is the contract.** Each line is parsed, deduplicated,
+  and inserted independently; one bad line never blocks the rest. The
+  response reports `created`, `duplicates`, and `failed` (with physical line
+  numbers so the operator can find them in the pasted text).
+- **Names are generated** as `scheme-address` (`socks5-45.74.31.41:6461`);
+  the same address with different credentials imports with a `-2`, `-3`
+  suffix. Named edits stay possible per row afterwards.
+- **Duplicates are exact-URL matches** against the registry (decrypted for
+  comparison; the admin owns the cipher and proxy counts are
+  operator-scale) and within the batch itself. They are reported, not
+  errors — re-pasting a list is idempotent.
+- Blank lines are skipped without consuming a report entry; an entirely
+  empty (or whitespace-only) list is a 400; the batch is capped at 1000
+  lines, and one snapshot rebuild runs after the whole batch.
 
 ### TLS interception: skip_tls_verify
 
@@ -177,12 +209,22 @@ A 10 s dial timeout is set explicitly on the forward dialer for all proxied
 transports; a bare `http.Transport` has no connect timeout of its own, and a
 dead proxy must fail fast enough for the failover loop to be useful.
 
+**SOCKS4/4a.** `golang.org/x/net` has no SOCKS4 client, so the egress package
+implements the 1992-era handshake directly (about 60 lines): `VN=4, CD=1`,
+port, IPv4 address, null-terminated userid; reply is granted on code 90.
+`socks4` resolves the target hostname **locally** (the protocol has no
+hostname field — that DNS lookup leaves from the host, not the proxy);
+`socks4a` sends the `0.0.0.1` marker plus the null-terminated hostname so the
+proxy resolves it. SOCKS4 has no password field: URL credentials contribute
+only the username as the handshake userid.
+
 ## 6. Admin surface
 
 | Route | Purpose |
 |---|---|
 | `GET /admin/api/proxies` | list with health (calls, errors, cooldown) |
 | `POST /admin/api/proxies` | create `{name, url, enabled?}` |
+| `POST /admin/api/proxies/bulk` | import a pasted list `{urls, skip_tls_verify}` |
 | `PUT /admin/api/proxies/{id}` | update; omitted `url` keeps the stored secret |
 | `DELETE /admin/api/proxies/{id}` | delete + scrub from all `providers.proxy_ids` |
 | `POST /admin/api/proxies/{id}/check` | connectivity test through the proxy |

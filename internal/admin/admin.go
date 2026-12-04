@@ -137,6 +137,7 @@ func (a *Admin) Register(mux *http.ServeMux) {
 	auth("POST /admin/api/providers/{id}/models/fetch", a.handleFetchModels)
 	auth("GET /admin/api/proxies", a.handleListProxies)
 	auth("POST /admin/api/proxies", a.handleCreateProxy)
+	auth("POST /admin/api/proxies/bulk", a.handleBulkCreateProxies)
 	auth("PUT /admin/api/proxies/{id}", a.handleUpdateProxy)
 	auth("DELETE /admin/api/proxies/{id}", a.handleDeleteProxy)
 	auth("POST /admin/api/proxies/{id}/check", a.handleCheckProxy)
@@ -778,6 +779,118 @@ func (a *Admin) handleCreateProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, p)
+}
+
+// bulkImportLimit bounds one pasted list; the JSON body cap (1MB) is the
+// hard ceiling, this keeps the report and DB writes proportional.
+const bulkImportLimit = 1000
+
+// handleBulkCreateProxies imports a pasted list of proxy URLs, one per line.
+// Every line is validated and imported independently — partial success is
+// the contract, so one bad or duplicate line never blocks the rest. Names
+// are generated from scheme + address; an exact URL already in the registry
+// (or earlier in the same list) is reported as a duplicate, and the same
+// address with different credentials imports with a numeric name suffix.
+func (a *Admin) handleBulkCreateProxies(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		URLs          string `json:"urls"`
+		SkipTLSVerify bool   `json:"skip_tls_verify"`
+	}
+	if !jsonBody(w, r, &req) {
+		return
+	}
+	lines := strings.Split(req.URLs, "\n")
+	if len(lines) > bulkImportLimit {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "at most " + strconv.Itoa(bulkImportLimit) + " lines per import"})
+		return
+	}
+	nonBlank := 0
+	for _, l := range lines {
+		if strings.TrimSpace(l) != "" {
+			nonBlank++
+		}
+	}
+	if nonBlank == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "no proxy urls found"})
+		return
+	}
+	rows, err := a.St.ListProxies()
+	if err != nil {
+		errJSON(w, err)
+		return
+	}
+	// exact-URL duplicates against the registry: decrypt the stored URLs
+	// (admin owns the cipher; proxies are operator-scale so this is cheap)
+	knownURL := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		if raw, err := a.Cipher.Decrypt(row.URLEncrypted); err == nil {
+			knownURL[string(raw)] = true
+		}
+	}
+	nameTaken := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		nameTaken[row.Name] = true
+	}
+
+	type failure struct {
+		Line  int    `json:"line"`
+		URL   string `json:"url"`
+		Error string `json:"error"`
+	}
+	created := []*store.Proxy{}
+	var duplicates []string
+	var failed []failure
+	for i, raw := range lines {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue // blank lines are not failures; line numbers stay physical
+		}
+		u, err := egress.Parse(line)
+		if err != nil {
+			failed = append(failed, failure{Line: i + 1, URL: line, Error: err.Error()})
+			continue
+		}
+		normalized := u.String()
+		if knownURL[normalized] {
+			duplicates = append(duplicates, normalized)
+			continue
+		}
+		enc, err := a.Cipher.Encrypt([]byte(normalized))
+		if err != nil {
+			failed = append(failed, failure{Line: i + 1, URL: line, Error: err.Error()})
+			continue
+		}
+		name := u.Scheme + "-" + u.Host
+		if nameTaken[name] {
+			// same address with different credentials: import as a
+			// separate row with a numeric suffix
+			base, n := name, 2
+			for nameTaken[name] {
+				name = base + "-" + strconv.Itoa(n)
+				n++
+			}
+		}
+		p := &store.Proxy{Name: name, Scheme: u.Scheme, Host: u.Host,
+			SkipTLSVerify: req.SkipTLSVerify, URLEncrypted: enc, Enabled: true}
+		if err := a.St.CreateProxy(p); err != nil {
+			failed = append(failed, failure{Line: i + 1, URL: line, Error: err.Error()})
+			continue
+		}
+		knownURL[normalized] = true
+		nameTaken[name] = true
+		created = append(created, p)
+	}
+	if len(created) > 0 {
+		if err := a.rebuild(); err != nil {
+			errJSON(w, err)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"created":    created,
+		"duplicates": duplicates,
+		"failed":     failed,
+	})
 }
 
 func (a *Admin) handleUpdateProxy(w http.ResponseWriter, r *http.Request) {

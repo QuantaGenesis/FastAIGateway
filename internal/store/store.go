@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -77,7 +78,7 @@ func (s *Store) migrate() error {
 			default_combo_id INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS proxies (
 			id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
-			scheme TEXT NOT NULL CHECK(scheme IN ('http','https','socks5','socks5h')),
+			scheme TEXT NOT NULL CHECK(scheme IN ('http','https','socks5','socks5h','socks4','socks4a')),
 			host TEXT NOT NULL,
 			url_encrypted BLOB NOT NULL,
 			skip_tls_verify INTEGER NOT NULL DEFAULT 0,
@@ -135,6 +136,9 @@ func (s *Store) migrate() error {
 			}
 		}
 	}
+	if err := s.upgradeProxiesSchemes(); err != nil {
+		return err
+	}
 	// Retired endpoint IDs can still appear in usage and quota buckets.
 	// Allocate new IDs monotonically, including when the highest row is deleted.
 	if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS endpoint_sequence (id INTEGER PRIMARY KEY CHECK(id=1), last_id INTEGER NOT NULL)`); err != nil {
@@ -144,6 +148,47 @@ func (s *Store) migrate() error {
 		return err
 	}
 	return nil
+}
+
+// upgradeProxiesSchemes rebuilds the proxies table when its scheme CHECK
+// predates socks4/socks4a support. SQLite cannot ALTER a CHECK constraint,
+// so the table is copied, dropped, and renamed (the repairComboStepsFK
+// pattern). No-op on fresh databases, where the CREATE above already uses
+// the new CHECK.
+func (s *Store) upgradeProxiesSchemes() error {
+	var sqlText string
+	err := s.db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='table' AND name='proxies'`).Scan(&sqlText)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if strings.Contains(sqlText, "socks4") {
+		return nil
+	}
+	return s.tx(func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`CREATE TABLE proxies_schemes (
+			id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+			scheme TEXT NOT NULL CHECK(scheme IN ('http','https','socks5','socks5h','socks4','socks4a')),
+			host TEXT NOT NULL,
+			url_encrypted BLOB NOT NULL,
+			skip_tls_verify INTEGER NOT NULL DEFAULT 0,
+			enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL)`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO proxies_schemes(id,name,scheme,host,url_encrypted,skip_tls_verify,enabled,created_at)
+			SELECT id,name,scheme,host,url_encrypted,skip_tls_verify,enabled,created_at FROM proxies`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DROP TABLE proxies`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`ALTER TABLE proxies_schemes RENAME TO proxies`); err != nil {
+			return err
+		}
+		return nil
+	})
 }
 
 // migrateV1 upgrades a v1 database (models with public_name, combinations +

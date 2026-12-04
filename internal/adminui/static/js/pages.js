@@ -1208,6 +1208,64 @@
           [h("button", { class: "btn ghost", type: "button", onclick: () => modal.close() }, "Cancel"), save]);
       };
 
+      const importModal = () => {
+        const err = FG.formError();
+        const report = h("div");
+        const text = h("textarea", { class: "textarea mono", style: { minHeight: "170px" }, placeholder:
+          "socks5://45.74.31.41:6461\nhttp://8.211.195.173:4145\nsocks4://183.106.215.208:1080\nsocks5://98.178.72.21:10919\nhttps://93.115.174.1:1080" });
+        const skipTLS = h("input", { type: "checkbox" });
+        const submit = h("button", { class: "btn primary", type: "button" }, FG.icons.plus(), " Import");
+        const done = h("button", { class: "btn", type: "button", onclick: () => { modal.close(); load(); } }, "Done");
+        done.style.display = "none";
+        submit.addEventListener("click", async () => {
+          err.hide();
+          report.innerHTML = "";
+          const lines = text.value.split("\n").filter((l) => l.trim());
+          if (!lines.length) { err.show("Paste at least one proxy URL."); return; }
+          FG.withSpinner(submit, true, "Importing…");
+          try {
+            const r = await api.post("/proxies/bulk", { urls: text.value, skip_tls_verify: skipTLS.checked });
+            const created = r.created || [];
+            const dups = r.duplicates || [];
+            const failed = r.failed || [];
+            FG.toast(`Imported ${created.length}` + (dups.length ? ` · ${dups.length} duplicate${dups.length > 1 ? "s" : ""}` : ""), "success");
+            if (!failed.length && !dups.length) {
+              modal.close();
+              load();
+              return;
+            }
+            // keep the modal open with a per-line report when anything
+            // needs attention
+            submit.style.display = "none";
+            done.style.display = "";
+            const items = [];
+            for (const f of failed) items.push(h("li", null,
+              h("span", { class: "mono small" }, `line ${f.line}: ${f.url}`),
+              h("span", { class: "small", style: { color: "var(--error)" } }, " — " + f.error)));
+            for (const d of dups) items.push(h("li", null,
+              h("span", { class: "mono small" }, d),
+              h("span", { class: "small muted" }, " — already exists, skipped")));
+            report.append(
+              h("p", { class: "small muted" },
+                `Created ${created.length} · duplicates ${dups.length} · failed ${failed.length}`),
+              h("ul", { class: "small", style: { paddingLeft: "18px", display: "grid", gap: "4px" } }, ...items));
+          } catch (ex) {
+            err.show(ex.message);
+            FG.withSpinner(submit, false);
+          }
+        });
+        const modal = FG.modal("Import proxy list",
+          h("div", null,
+            FG.field("Proxy URLs", text, "One proxy per line — http, https, socks5, socks5h, socks4, socks4a. Existing proxies are skipped; invalid lines are reported with their line number."),
+            FG.field("Skip TLS verification",
+              h("label", { style: { display: "flex", gap: "8px", alignItems: "center" } },
+                skipTLS,
+                h("span", { class: "small muted" }, "accept the proxies' certificates (curl -k) — applies to every imported proxy"))),
+            err, report),
+          [h("button", { class: "btn ghost", type: "button", onclick: () => modal.close() }, "Cancel"), submit, done]);
+        text.focus();
+      };
+
       const load = async () => {
         const version = ++loadVersion;
         const proxies = await api.get("/proxies").catch(() => null);
@@ -1291,7 +1349,9 @@
       content.append(
         h("div", { class: "page-head" },
           h("div", null, h("h1", null, "Proxies"), h("p", null, FG.pages.proxies.sub)),
-          h("div", { class: "page-actions" }, h("button", { class: "btn primary", type: "button", onclick: () => proxyModal(null) }, FG.icons.plus(), " Create proxy"))),
+          h("div", { class: "page-actions" },
+            h("button", { class: "btn", type: "button", onclick: () => importModal() }, FG.icons.plus(), " Import list"),
+            h("button", { class: "btn primary", type: "button", onclick: () => proxyModal(null) }, FG.icons.plus(), " Create proxy"))),
         panel);
       await load();
       if (gen !== FG.renderGen) return;

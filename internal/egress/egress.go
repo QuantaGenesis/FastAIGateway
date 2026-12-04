@@ -5,16 +5,20 @@
 //	https://proxy.corp:8443
 //	socks5://user:pass@10.0.0.5:1080
 //	socks5h://host:1080       (DNS resolved through the proxy)
+//	socks4://host:1080        (classic SOCKS4; DNS resolved locally)
+//	socks4a://host:1080       (SOCKS4a; hostname sent through the proxy)
 //
 // Validation is strict, following the rules popularized by new-api: the
-// scheme must be http, https, socks5, or socks5h; a host is required; the
-// port (when present) must be in 1..65535; and paths, queries, and fragments
-// are rejected because no proxy protocol can use them.
+// scheme must be http, https, socks5, socks5h, socks4, or socks4a; a host is
+// required; the port (when present) must be in 1..65535; and paths, queries,
+// and fragments are rejected because no proxy protocol can use them.
 package egress
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -39,9 +43,9 @@ func Parse(raw string) (*url.URL, error) {
 	}
 	u.Scheme = strings.ToLower(u.Scheme)
 	switch u.Scheme {
-	case "http", "https", "socks5", "socks5h":
+	case "http", "https", "socks5", "socks5h", "socks4", "socks4a":
 	default:
-		return nil, fmt.Errorf("proxy URL must use http, https, socks5, or socks5h")
+		return nil, fmt.Errorf("proxy URL must use http, https, socks5, socks5h, socks4, or socks4a")
 	}
 	if u.Hostname() == "" {
 		return nil, fmt.Errorf("proxy URL must include a host")
@@ -70,7 +74,7 @@ func Parse(raw string) (*url.URL, error) {
 			u.Host = net.JoinHostPort(u.Hostname(), "80")
 		case "https":
 			u.Host = net.JoinHostPort(u.Hostname(), "443")
-		default: // socks5, socks5h
+		default: // socks4, socks4a, socks5, socks5h
 			u.Host = net.JoinHostPort(u.Hostname(), "1080")
 		}
 	}
@@ -81,6 +85,112 @@ func Parse(raw string) (*url.URL, error) {
 // fast enough for the failover loop to be useful; a bare http.Transport has
 // no dial timeout of its own.
 var forwardDialer = &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+
+// ---- SOCKS4 / SOCKS4a (golang.org/x/net implements only SOCKS5) ----
+
+// socks4Dialer speaks the original SOCKS protocol (version 4) plus the
+// SOCKS4a hostname extension. SOCKS4 has no password field: URL credentials
+// use only the username as the handshake userid.
+//
+//	remote=false (socks4):  the target hostname is resolved LOCALLY and the
+//	                        IPv4 address is sent to the proxy — the DNS
+//	                        lookup leaves through the host, not the proxy.
+//	remote=true  (socks4a): the hostname is sent to the proxy after the
+//	                        userid (marker address 0.0.0.1), so the proxy
+//	                        resolves it.
+type socks4Dialer struct {
+	proxyAddr string
+	user      string
+	remote    bool
+	forward   *net.Dialer
+}
+
+const socks4HandshakeTimeout = 10 * time.Second
+
+var socks4Replies = map[byte]string{
+	91: "request rejected or failed",
+	92: "request rejected: identd unreachable",
+	93: "request rejected: userid mismatch",
+}
+
+func (d *socks4Dialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	host, portText, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, fmt.Errorf("socks4: invalid target %q", address)
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1 || port > 65535 {
+		return nil, fmt.Errorf("socks4: invalid target port %q", portText)
+	}
+	conn, err := d.forward.DialContext(ctx, network, d.proxyAddr)
+	if err != nil {
+		return nil, err
+	}
+	deadline := time.Now().Add(socks4HandshakeTimeout)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl
+	}
+	conn.SetDeadline(deadline)
+	if err := d.handshake(ctx, conn, host, port); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	conn.SetDeadline(time.Time{})
+	return conn, nil
+}
+
+func (d *socks4Dialer) handshake(ctx context.Context, conn net.Conn, host string, port int) error {
+	req := make([]byte, 0, 10+len(d.user)+len(host))
+	req = append(req, 4, 1, byte(port>>8), byte(port)) // VN=4, CD=CONNECT
+	if ip := net.ParseIP(host); ip != nil {
+		ip4 := ip.To4()
+		if ip4 == nil {
+			return fmt.Errorf("socks4: IPv6 targets are not supported")
+		}
+		req = append(req, ip4...)
+		req = append(req, d.user...)
+		req = append(req, 0)
+	} else if d.remote {
+		// SOCKS4a: the 0.0.0.1 marker address tells the proxy a
+		// null-terminated hostname follows the userid
+		req = append(req, 0, 0, 0, 1)
+		req = append(req, d.user...)
+		req = append(req, 0)
+		req = append(req, host...)
+		req = append(req, 0)
+	} else {
+		// classic SOCKS4 carries an IPv4 address only: resolve locally
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return fmt.Errorf("socks4: resolve %s: %w", host, err)
+		}
+		for _, ip := range ips {
+			if ip4 := ip.IP.To4(); ip4 != nil {
+				req = append(req, ip4...)
+				req = append(req, d.user...)
+				req = append(req, 0)
+				break
+			}
+		}
+		if len(req) == 4 {
+			return fmt.Errorf("socks4: no IPv4 address for %s", host)
+		}
+	}
+	if _, err := conn.Write(req); err != nil {
+		return err
+	}
+	var resp [8]byte
+	if _, err := io.ReadFull(conn, resp[:]); err != nil {
+		return err
+	}
+	if resp[1] != 90 {
+		if msg, ok := socks4Replies[resp[1]]; ok {
+			return fmt.Errorf("socks4: %s", msg)
+		}
+		return fmt.Errorf("socks4: request rejected (code %d)", resp[1])
+	}
+	return nil
+}
 
 // Client builds an http.Client whose egress goes through the proxy u, with
 // the same transport tuning as the direct-path client in internal/state.
@@ -122,6 +232,14 @@ func Client(u *url.URL, insecure bool) (*http.Client, error) {
 			return nil, fmt.Errorf("socks dialer does not support context cancellation")
 		}
 		t.DialContext = ctxDialer.DialContext
+	case "socks4", "socks4a":
+		t.Proxy = nil // same dial-layer tunneling as socks5
+		user := ""
+		if u.User != nil {
+			user = u.User.Username() // SOCKS4 has no password field
+		}
+		t.DialContext = (&socks4Dialer{proxyAddr: u.Host, user: user,
+			remote: u.Scheme == "socks4a", forward: forwardDialer}).DialContext
 	default:
 		return nil, fmt.Errorf("unsupported proxy scheme %q", u.Scheme)
 	}
