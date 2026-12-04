@@ -75,6 +75,12 @@ func (s *Store) migrate() error {
 			key_prefix TEXT NOT NULL, rpm_limit INTEGER NOT NULL DEFAULT 0, tpm_limit INTEGER NOT NULL DEFAULT 0,
 			quota_tokens INTEGER NOT NULL DEFAULT 0, allowed_models TEXT NOT NULL DEFAULT '[]',
 			default_combo_id INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS proxies (
+			id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+			scheme TEXT NOT NULL CHECK(scheme IN ('http','https','socks5','socks5h')),
+			host TEXT NOT NULL,
+			url_encrypted BLOB NOT NULL,
+			enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS usage_minutes (
 			minute INTEGER NOT NULL, endpoint_key_id INTEGER NOT NULL, combo_id INTEGER NOT NULL,
 			model_id INTEGER NOT NULL, requests INTEGER NOT NULL, errors INTEGER NOT NULL,
@@ -112,6 +118,7 @@ func (s *Store) migrate() error {
 	}
 	for _, col := range []struct{ table, name, definition string }{
 		{"providers", "max_inflight", "INTEGER NOT NULL DEFAULT 0"},
+		{"providers", "proxy_ids", "TEXT NOT NULL DEFAULT '[]'"},
 		{"combo_steps", "key_policy", "TEXT NOT NULL DEFAULT 'weighted'"},
 		{"combo_steps", "tier", "INTEGER NOT NULL DEFAULT 0"},
 		{"endpoint_keys", "key_encrypted", "BLOB"},
@@ -387,8 +394,23 @@ type Provider struct {
 	Protocol     string            `json:"protocol"`
 	AuthHeader   string            `json:"auth_header"`
 	ExtraHeaders map[string]string `json:"extra_headers"`
+	ProxyIDs     []int64           `json:"proxy_ids"` // ordered egress proxy pool; empty = direct
 	Enabled      bool              `json:"enabled"`
 	CreatedAt    int64             `json:"created_at"`
+}
+
+// Proxy is one egress proxy. URLEncrypted holds the full URL (including any
+// credentials) sealed with the master key; Scheme and Host are non-secret
+// denormalized copies for list views, so the secret never needs decrypting
+// outside the snapshot build.
+type Proxy struct {
+	ID           int64  `json:"id"`
+	Name         string `json:"name"`
+	Scheme       string `json:"scheme"`
+	Host         string `json:"host"`
+	URLEncrypted []byte `json:"-"` // never serialized
+	Enabled      bool   `json:"enabled"`
+	CreatedAt    int64  `json:"created_at"`
 }
 
 type ProviderKey struct {

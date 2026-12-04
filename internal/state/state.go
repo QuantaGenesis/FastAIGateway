@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"fastgateway/internal/egress"
 	"fastgateway/internal/health"
 	"fastgateway/internal/ratelimit"
 	"fastgateway/internal/store"
@@ -77,6 +78,8 @@ type Provider struct {
 	Enabled      bool
 	Keys         []*Key // all keys of the provider, ordered by id
 	Client       *http.Client
+	Proxies      []*Proxy       // ordered egress pool; empty = direct egress
+	ProxyCursor  *atomic.Uint64 // pool round-robin cursor, shared across rebuilds
 }
 
 // HasKey reports whether any usable key exists in the full provider pool.
@@ -280,6 +283,7 @@ type Snapshot struct {
 	Providers      map[int64]*Provider
 	Models         map[int64]*Model
 	Keys           map[int64]*Key
+	Proxies        map[int64]*Proxy
 	Endpoints      map[int64]*Endpoint
 	KeyHash        map[string]*Endpoint // sha256 hex -> endpoint
 	Combos         map[int64]*Combo
@@ -318,31 +322,37 @@ type Manager struct {
 	buildMu sync.Mutex
 	ptr     atomic.Pointer[Snapshot]
 
-	mu           sync.Mutex // guards the derived-state maps below (admin path only)
-	keyHealth    map[int64]*health.KeyHealth
-	stepLatency  map[[2]int64]*health.MemberLatency // (comboID, stepID)
-	stepUseCount map[[2]int64]*atomic.Int64         // (comboID, stepID)
-	keyRPM       map[int64]*ratelimit.Limiter
-	keyTPM       map[int64]*ratelimit.Limiter
-	epRPM        map[int64]*ratelimit.Limiter
-	epTPM        map[int64]*ratelimit.Limiter
-	epQuota      map[int64]*atomic.Int64
-	epInflight   map[int64]*atomic.Int64
-	clients      map[int64]clientEntry
+	mu            sync.Mutex // guards the derived-state maps below (admin path only)
+	keyHealth     map[int64]*health.KeyHealth
+	stepLatency   map[[2]int64]*health.MemberLatency // (comboID, stepID)
+	stepUseCount  map[[2]int64]*atomic.Int64         // (comboID, stepID)
+	keyRPM        map[int64]*ratelimit.Limiter
+	keyTPM        map[int64]*ratelimit.Limiter
+	epRPM         map[int64]*ratelimit.Limiter
+	epTPM         map[int64]*ratelimit.Limiter
+	epQuota       map[int64]*atomic.Int64
+	epInflight    map[int64]*atomic.Int64
+	clients       map[int64]clientEntry
+	proxyBreakers map[int64]*ProxyBreaker
+	proxyClients  map[int64]proxyClientEntry
+	provProxyCur  map[int64]*atomic.Uint64
 }
 
 func NewManager() *Manager {
 	return &Manager{
-		keyHealth:    map[int64]*health.KeyHealth{},
-		stepLatency:  map[[2]int64]*health.MemberLatency{},
-		stepUseCount: map[[2]int64]*atomic.Int64{},
-		keyRPM:       map[int64]*ratelimit.Limiter{},
-		keyTPM:       map[int64]*ratelimit.Limiter{},
-		epRPM:        map[int64]*ratelimit.Limiter{},
-		epTPM:        map[int64]*ratelimit.Limiter{},
-		epQuota:      map[int64]*atomic.Int64{},
-		epInflight:   map[int64]*atomic.Int64{},
-		clients:      map[int64]clientEntry{},
+		keyHealth:     map[int64]*health.KeyHealth{},
+		stepLatency:   map[[2]int64]*health.MemberLatency{},
+		stepUseCount:  map[[2]int64]*atomic.Int64{},
+		keyRPM:        map[int64]*ratelimit.Limiter{},
+		keyTPM:        map[int64]*ratelimit.Limiter{},
+		epRPM:         map[int64]*ratelimit.Limiter{},
+		epTPM:         map[int64]*ratelimit.Limiter{},
+		epQuota:       map[int64]*atomic.Int64{},
+		epInflight:    map[int64]*atomic.Int64{},
+		clients:       map[int64]clientEntry{},
+		proxyBreakers: map[int64]*ProxyBreaker{},
+		proxyClients:  map[int64]proxyClientEntry{},
+		provProxyCur:  map[int64]*atomic.Uint64{},
 	}
 }
 
@@ -445,6 +455,10 @@ func (m *Manager) Build(st *store.Store, decrypt func([]byte) (string, error)) e
 	if err != nil {
 		return err
 	}
+	proxies, err := st.ListProxies()
+	if err != nil {
+		return err
+	}
 	quotaUsed, err := st.TokensUsedByEndpoint()
 	if err != nil {
 		return err
@@ -457,20 +471,55 @@ func (m *Manager) Build(st *store.Store, decrypt func([]byte) (string, error)) e
 		Providers:      map[int64]*Provider{},
 		Models:         map[int64]*Model{},
 		Keys:           map[int64]*Key{},
+		Proxies:        map[int64]*Proxy{},
 		Endpoints:      map[int64]*Endpoint{},
 		KeyHash:        map[string]*Endpoint{},
 		Combos:         map[int64]*Combo{},
 		CombosByServes: map[string][]*Combo{},
 	}
 
+	// egress proxies: decrypt into memory once; clients are cached per id
+	// and shared by every provider pool that references the proxy
+	for _, pr := range proxies {
+		br := m.proxyBreakers[pr.ID]
+		if br == nil {
+			br = &ProxyBreaker{}
+			m.proxyBreakers[pr.ID] = br
+		}
+		px := &Proxy{ID: pr.ID, Name: pr.Name, Scheme: pr.Scheme, Host: pr.Host,
+			Enabled: pr.Enabled, Breaker: br}
+		pt, err := decrypt(pr.URLEncrypted)
+		if err == nil {
+			if u, perr := egress.Parse(pt); perr == nil {
+				px.URL, px.Client = u.String(), m.proxyClientLocked(pr.ID, u)
+			}
+		}
+		// undecryptable or invalid rows stay out of the snapshot's routable
+		// set but keep their breaker so admin views still render
+		if px.Client != nil {
+			snap.Proxies[pr.ID] = px
+		}
+	}
+
 	// providers
 	for _, p := range providers {
 		client := m.clientLocked(p)
-		snap.Providers[p.ID] = &Provider{MaxInflight: p.MaxInflight, Runtime: m.clients[p.ID].runtime,
+		cur := m.provProxyCur[p.ID]
+		if cur == nil {
+			cur = &atomic.Uint64{}
+			m.provProxyCur[p.ID] = cur
+		}
+		prov := &Provider{MaxInflight: p.MaxInflight, Runtime: m.clients[p.ID].runtime,
 			ID: p.ID, Name: p.Name, BaseURL: p.BaseURL, Protocol: p.Protocol,
 			AuthHeader: p.AuthHeader, ExtraHeaders: p.ExtraHeaders, Enabled: p.Enabled,
-			Client: client,
+			Client: client, ProxyCursor: cur,
 		}
+		for _, pid := range p.ProxyIDs {
+			if px := snap.Proxies[pid]; px != nil && px.Enabled {
+				prov.Proxies = append(prov.Proxies, px)
+			}
+		}
+		snap.Providers[p.ID] = prov
 	}
 
 	// keys (grouped per provider)

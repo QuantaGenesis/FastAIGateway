@@ -658,7 +658,7 @@
           }));
         }
         root.innerHTML = "";
-        root.append(headCard(data), keysCard(data), await modelsCard(data));
+        root.append(headCard(data), keysCard(data), await proxiesCard(data), await modelsCard(data));
       };
 
       /* ---- head ---- */
@@ -965,6 +965,76 @@
         return chip;
       };
 
+      /* ---- egress proxies ---- */
+      const proxiesCard = async ({ provider: p }) => {
+        const card = h("div", { class: "card" });
+        let proxies = [];
+        try { proxies = (await api.get("/proxies")) || []; } catch (_) { proxies = []; }
+        const byID = new Map(proxies.map((x) => [x.id, x]));
+        const pool = () => (p.proxy_ids || []).map((id) => byID.get(id)).filter(Boolean);
+
+        const savePool = async (ids) => {
+          try {
+            await api.put("/providers/" + p.id, { ...p, proxy_ids: ids });
+            FG.toast("Egress pool updated", "success");
+          } catch (ex) {
+            FG.toast("Update failed: " + ex.message, "error");
+          }
+          load();
+        };
+
+        const render = () => {
+          card.innerHTML = "";
+          const rows = pool();
+          const assignSel = h("select", { class: "select" },
+            h("option", { value: "" }, "Add proxy to pool…"),
+            ...proxies.filter((x) => x.enabled && !(p.proxy_ids || []).includes(x.id))
+              .map((x) => h("option", { value: String(x.id) }, `${x.name} (${x.scheme} ${x.host})`)));
+          assignSel.addEventListener("change", () => {
+            if (!assignSel.value) return;
+            savePool([...(p.proxy_ids || []), parseInt(assignSel.value)]);
+          });
+          card.append(
+            h("div", { class: "card-title" },
+              h("h3", null, "Egress proxy pool"),
+              h("div", { class: "side" },
+                proxies.length ? assignSel
+                  : h("a", { class: "btn ghost sm", href: "#/proxies" }, FG.icons.plus(), " Create proxy"))),
+            rows.length ? h("table", { class: "table" },
+              h("tr", null, h("th", { class: "num" }, "#"), h("th", null, "Proxy"), h("th", null, "Address"),
+                h("th", { class: "num" }, "Calls"), h("th", null, "Status"), h("th", { style: { textAlign: "right" } }, "")),
+              ...rows.map((px, i) => {
+                const ids = p.proxy_ids || [];
+                const move = (dir) => {
+                  const next = [...ids];
+                  const j = i + dir;
+                  if (j < 0 || j >= next.length) return;
+                  [next[i], next[j]] = [next[j], next[i]];
+                  savePool(next);
+                };
+                let statusEl;
+                if (!px.enabled) statusEl = FG.badge("disabled", "");
+                else if (px.cooldown_remain_ms > 0) { statusEl = FG.cooldownBadge(); statusEl.update(px.cooldown_remain_ms); }
+                else statusEl = FG.badge("active", "success");
+                return h("tr", null,
+                  h("td", { class: "num mono" }, i + 1),
+                  h("td", { style: { fontWeight: "600" } }, px.name),
+                  h("td", null, h("span", { class: "chip" }, px.scheme + " "), " ", h("span", { class: "mono small" }, px.host)),
+                  h("td", { class: "num small mono" }, FG.fmt(px.calls || 0)),
+                  h("td", null, statusEl),
+                  h("td", { style: { textAlign: "right", whiteSpace: "nowrap" } },
+                    h("button", { class: "btn ghost sm", type: "button", title: "Move up", onclick: () => move(-1) }, FG.icons.arrowUp()), " ",
+                    h("button", { class: "btn ghost sm", type: "button", title: "Move down", onclick: () => move(1) }, FG.icons.arrowDown()), " ",
+                    h("button", { class: "btn sm danger", type: "button", title: "Remove from pool",
+                      onclick: () => savePool(ids.filter((x) => x !== px.id)) }, FG.icons.x())));
+              }))
+              : h("p", { class: "small muted", style: { margin: "6px 0 2px" } },
+                "Direct egress: upstream requests leave from this host's own address. Add proxies to route them through a pool."));
+        };
+        render();
+        return card;
+      };
+
       /* ---- models ---- */
       const modelsCard = async ({ provider: p }) => {
         const table = h("table", { class: "table" });
@@ -1076,6 +1146,137 @@
       content.append(
         h("a", { class: "backlink", href: "#/providers" }, "← Back to Providers"),
         root);
+    },
+  };
+
+  /* ================= EGRESS PROXIES ================= */
+  FG.pages.proxies = {
+    title: "Proxies",
+    sub: "Named HTTP/HTTPS/SOCKS5 egress proxies. Assign one or more to a provider and its upstream requests go through the pool, rotating round-robin.",
+    async render(content) {
+      const gen = FG.renderGen;
+      const panel = h("div", { class: "table-panel" });
+      let loadVersion = 0;
+
+      const proxyModal = (existing) => {
+        const isEdit = !!existing;
+        const err = FG.formError();
+        const name = h("input", { class: "input", placeholder: "e.g. eu-egress, tor-exit-2", value: existing ? existing.name : "" });
+        const url = h("input", { class: "input mono", placeholder: "socks5://user:pass@host:1080",
+          value: "", autocomplete: "off" });
+        const enabled = h("input", { type: "checkbox", checked: existing ? existing.enabled : true });
+        const save = h("button", { class: "btn primary", type: "button" }, isEdit ? "Save changes" : "Create proxy");
+        save.addEventListener("click", async () => {
+          err.hide();
+          if (!name.value.trim()) { err.show("Name is required."); return; }
+          if (!isEdit && !url.value.trim()) { err.show("Proxy URL is required."); return; }
+          if (!isEdit && !/^(https?|socks5h?):\/\//i.test(url.value.trim())) {
+            err.show("URL must start with http://, https://, socks5://, or socks5h://.");
+            return;
+          }
+          FG.withSpinner(save, true, isEdit ? "Saving…" : "Creating…");
+          const payload = { name: name.value.trim(), enabled: enabled.checked };
+          if (url.value.trim()) payload.url = url.value.trim();
+          try {
+            if (isEdit) await api.put("/proxies/" + existing.id, payload);
+            else await api.post("/proxies", payload);
+            FG.toast(isEdit ? "Proxy updated" : "Proxy created", "success");
+            modal.close();
+            load();
+          } catch (ex) { err.show(ex.message); FG.withSpinner(save, false); }
+        });
+        const modal = FG.modal(isEdit ? "Edit proxy — " + existing.name : "Create egress proxy",
+          h("div", null,
+            FG.field("Name", name),
+            FG.field("Proxy URL", url, isEdit
+              ? "Leave empty to keep the stored URL (credentials are not shown). Supported: http, https, socks5, socks5h."
+              : "Full URL with optional credentials. Example: socks5://user:pass@10.0.0.5:1080"),
+            FG.field("Enabled", h("label", { style: { display: "flex", gap: "8px", alignItems: "center" } }, enabled, h("span", { class: "small muted" }, "route traffic through this proxy"))),
+            err),
+          [h("button", { class: "btn ghost", type: "button", onclick: () => modal.close() }, "Cancel"), save]);
+      };
+
+      const load = async () => {
+        const version = ++loadVersion;
+        const proxies = await api.get("/proxies").catch(() => null);
+        if (gen !== FG.renderGen || version !== loadVersion) return;
+        panel.innerHTML = "";
+        if (!(proxies || []).length) {
+          panel.append(FG.empty("🌐", "No egress proxies", "Define HTTP/HTTPS/SOCKS5 proxies here, then assign them to providers on the provider page.",
+            h("button", { class: "btn primary", type: "button", onclick: () => proxyModal(null) }, FG.icons.plus(), " Create proxy")));
+          return;
+        }
+        panel.append(h("table", { class: "table" },
+          h("tr", null, h("th", null, "Name"), h("th", null, "Address"), h("th", null, "Used by"),
+            h("th", { class: "num" }, "Calls"), h("th", { class: "num" }, "Errors"), h("th", null, "Status"),
+            h("th", { style: { textAlign: "right" } }, "Actions")),
+          ...proxies.map((px) => {
+            const resEl = h("span", { style: { display: "inline-flex", verticalAlign: "middle", marginRight: "6px" } });
+            const checkBtn = h("button", { class: "btn ghost sm", type: "button",
+              title: "Test the tunnel with one request through the proxy" }, FG.icons.play(), " Check");
+            checkBtn.addEventListener("click", async () => {
+              FG.withSpinner(checkBtn, true, "Checking…");
+              resEl.innerHTML = "";
+              try {
+                const r = await api.post(`/proxies/${px.id}/check`);
+                const txt = r.ok
+                  ? `✓ ${r.status || "tunnel ok"} · ${r.latency_ms}ms`
+                  : `✗ ${r.detail || "failed"}`;
+                const b = FG.badge(txt, r.ok ? "success" : "error", false);
+                b.classList.add("clip"); b.title = txt;
+                resEl.append(b);
+              } catch (ex) {
+                const b = FG.badge("✗ " + ex.message, "error", false);
+                b.classList.add("clip"); b.title = ex.message;
+                resEl.append(b);
+              }
+              FG.withSpinner(checkBtn, false);
+            });
+            let statusEl;
+            if (!px.enabled) statusEl = FG.badge("disabled", "");
+            else if (px.cooldown_remain_ms > 0) { statusEl = FG.cooldownBadge(); statusEl.update(px.cooldown_remain_ms); }
+            else statusEl = FG.badge("active", "success");
+            const toggleBtn = h("button", {
+              class: "btn ghost sm", type: "button", onclick: async () => {
+                toggleBtn.disabled = true;
+                try {
+                  await api.put("/proxies/" + px.id, { enabled: !px.enabled });
+                  FG.toast(px.enabled ? "Proxy disabled" : "Proxy enabled", "success");
+                  load();
+                } catch (ex) { toggleBtn.disabled = false; FG.toast("Failed: " + ex.message, "error"); }
+              },
+            }, px.enabled ? "Disable" : "Enable");
+            return h("tr", null,
+              h("td", { style: { fontWeight: "600" } }, px.name),
+              h("td", null, h("span", { class: "chip" }, px.scheme + " "), " ", h("span", { class: "mono small" }, px.host)),
+              h("td", null, (px.used_by || []).length
+                ? px.used_by.map((n) => h("a", { class: "chip", href: "#/providers", title: n }, n))
+                : h("span", { class: "small faint" }, "—")),
+              h("td", { class: "num small mono" }, FG.fmt(px.calls || 0)),
+              h("td", { class: "num small mono" }, px.errors ? h("span", { style: { color: "var(--error)" } }, FG.fmt(px.errors)) : h("span", { class: "faint" }, "—")),
+              h("td", null, resEl, statusEl),
+              h("td", { style: { textAlign: "right", whiteSpace: "nowrap" } },
+                checkBtn, " ",
+                h("button", { class: "btn ghost sm", type: "button", title: "Edit proxy", onclick: () => proxyModal(px) }, FG.icons.edit()), " ",
+                toggleBtn, " ",
+                h("button", {
+                  class: "btn sm danger", type: "button", title: "Delete proxy", onclick: async () => {
+                    if (!(await FG.confirm("Delete proxy", `Delete "${px.name}"? It will be removed from every provider pool that uses it.`, "Delete"))) return;
+                    await api.del("/proxies/" + px.id);
+                    FG.toast("Proxy deleted", "success");
+                    load();
+                  },
+                }, FG.icons.trash())));
+          })));
+      };
+
+      content.append(
+        h("div", { class: "page-head" },
+          h("div", null, h("h1", null, "Proxies"), h("p", null, FG.pages.proxies.sub)),
+          h("div", { class: "page-actions" }, h("button", { class: "btn primary", type: "button", onclick: () => proxyModal(null) }, FG.icons.plus(), " Create proxy"))),
+        panel);
+      await load();
+      if (gen !== FG.renderGen) return;
     },
   };
 

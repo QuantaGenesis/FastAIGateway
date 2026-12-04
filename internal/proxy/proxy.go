@@ -402,12 +402,22 @@ func (g *Gateway) upstreamCall(ri *reqInfo, step *state.Step, key *state.Key) ro
 		headers = ri.r.Header
 	}
 	p.SetHeaders(req, key.Plaintext, headers)
-	resp, err := p.Client.Do(req)
+	client, px := p.PickClient(time.Now().UnixMilli())
+	resp, err := client.Do(req)
 	if err != nil {
+		// Blame the proxy only for network-phase errors: a cancellation
+		// (client gone, combo timeout, first-token timer) says nothing
+		// about proxy health.
+		if px != nil && context.Cause(ctx) == nil {
+			px.Breaker.Fail(time.Now().UnixMilli())
+		}
 		if context.Cause(ctx) == context.DeadlineExceeded {
 			return route.AttemptResult{Status: 504, Err: "upstream deadline exceeded", ProviderFailure: true}
 		}
 		return route.AttemptResult{ProviderFailure: true, OK: false, Status: 0, Err: "upstream connect error: " + err.Error(), TTFBMS: time.Since(callStart).Milliseconds()}
+	}
+	if px != nil {
+		px.Breaker.Success() // tunnel delivered response headers
 	}
 	defer resp.Body.Close()
 	res := route.AttemptResult{ProviderFailure: resp.StatusCode >= 500, Status: resp.StatusCode, RetryAfterMS: retryAfterMS(resp.Header.Get("Retry-After")), TTFBMS: time.Since(callStart).Milliseconds()}

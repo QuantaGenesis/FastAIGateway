@@ -1,0 +1,74 @@
+package egress
+
+import (
+	"net/url"
+	"testing"
+)
+
+func TestParse(t *testing.T) {
+	cases := []struct {
+		name, in, want string
+		fail           bool
+	}{
+		{name: "empty is no proxy", in: "", want: ""},
+		{name: "whitespace is no proxy", in: "   ", want: ""},
+		{name: "http with port", in: "http://proxy.internal:8080", want: "http://proxy.internal:8080"},
+		{name: "http default port", in: "http://proxy.internal", want: "http://proxy.internal:80"},
+		{name: "https default port", in: "https://proxy.corp", want: "https://proxy.corp:443"},
+		{name: "https with port", in: "HTTPS://proxy.corp:8443", want: "https://proxy.corp:8443"},
+		{name: "socks5 default port", in: "socks5://10.0.0.5", want: "socks5://10.0.0.5:1080"},
+		{name: "socks5h with port", in: "socks5h://host.example:1080", want: "socks5h://host.example:1080"},
+		{name: "socks5 with credentials", in: "socks5://user:pass@10.0.0.5:1080", want: "socks5://user:pass@10.0.0.5:1080"},
+		{name: "http with credentials", in: "http://u:p@127.0.0.1:3128", want: "http://u:p@127.0.0.1:3128"},
+		{name: "ipv6 host", in: "http://[::1]:8080", want: "http://[::1]:8080"},
+		{name: "trailing slash ok", in: "http://proxy.internal:8080/", want: "http://proxy.internal:8080"},
+		{name: "bad scheme", in: "ftp://proxy.internal", fail: true},
+		{name: "no scheme", in: "proxy.internal:1080", fail: true},
+		{name: "missing host", in: "http://", fail: true},
+		{name: "port zero", in: "http://proxy.internal:0", fail: true},
+		{name: "port too high", in: "http://proxy.internal:65536", fail: true},
+		{name: "port not a number", in: "http://proxy.internal:http", fail: true},
+		{name: "path rejected", in: "http://proxy.internal:8080/path", fail: true},
+		{name: "query rejected", in: "http://proxy.internal:8080?x=1", fail: true},
+		{name: "fragment rejected", in: "http://proxy.internal:8080#f", fail: true},
+		{name: "garbage", in: "::://%%%", fail: true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := Parse(c.in)
+			if c.fail {
+				if err == nil {
+					t.Fatalf("Parse(%q) = %v, want error", c.in, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Parse(%q): %v", c.in, err)
+			}
+			var want *url.URL
+			if c.want != "" {
+				w, err := url.Parse(c.want)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want = w
+			}
+			if (got == nil) != (want == nil) {
+				t.Fatalf("Parse(%q) = %v, want %v", c.in, got, want)
+			}
+			if got != nil && got.String() != want.String() {
+				t.Fatalf("Parse(%q) = %q, want %q", c.in, got.String(), want.String())
+			}
+		})
+	}
+}
+
+func TestClientRejectsUnsupportedScheme(t *testing.T) {
+	u, err := Parse("socks4://proxy.internal")
+	if err == nil || u != nil {
+		t.Fatal("socks4 must be rejected by Parse")
+	}
+	if _, err := Client(&url.URL{Scheme: "socks4", Host: "x:1"}); err == nil {
+		t.Fatal("Client must reject an unsupported scheme")
+	}
+}

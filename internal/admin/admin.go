@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,6 +23,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"fastgateway/internal/crypto"
+	"fastgateway/internal/egress"
 	"fastgateway/internal/route"
 	"fastgateway/internal/state"
 	"fastgateway/internal/store"
@@ -133,6 +135,11 @@ func (a *Admin) Register(mux *http.ServeMux) {
 	auth("PUT /admin/api/providers/{id}/keys/{kid}", a.handleUpdateKey)
 	auth("DELETE /admin/api/providers/{id}/keys/{kid}", a.handleDeleteKey)
 	auth("POST /admin/api/providers/{id}/models/fetch", a.handleFetchModels)
+	auth("GET /admin/api/proxies", a.handleListProxies)
+	auth("POST /admin/api/proxies", a.handleCreateProxy)
+	auth("PUT /admin/api/proxies/{id}", a.handleUpdateProxy)
+	auth("DELETE /admin/api/proxies/{id}", a.handleDeleteProxy)
+	auth("POST /admin/api/proxies/{id}/check", a.handleCheckProxy)
 	auth("GET /admin/api/models", a.handleListModels)
 	auth("POST /admin/api/models", a.handleCreateModel)
 	auth("PUT /admin/api/models/{id}", a.handleUpdateModel)
@@ -359,6 +366,12 @@ func (a *Admin) handleCreateProvider(w http.ResponseWriter, r *http.Request) {
 	if p.ExtraHeaders == nil {
 		p.ExtraHeaders = map[string]string{}
 	}
+	if msg, ids := a.validProxyIDs(p.ProxyIDs); msg != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
+		return
+	} else {
+		p.ProxyIDs = ids
+	}
 	p.Enabled = true
 	if err := a.St.CreateProvider(&p); err != nil {
 		errJSON(w, err)
@@ -382,6 +395,12 @@ func (a *Admin) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.ID = id
+	if msg, ids := a.validProxyIDs(p.ProxyIDs); msg != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
+		return
+	} else {
+		p.ProxyIDs = ids
+	}
 	if err := a.St.UpdateProvider(&p); err != nil {
 		errJSON(w, err)
 		return
@@ -391,6 +410,36 @@ func (a *Admin) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, p)
+}
+
+// validProxyIDs dedupes a provider's proxy pool preserving order and checks
+// that every id references an existing proxy row.
+func (a *Admin) validProxyIDs(ids []int64) (string, []int64) {
+	if len(ids) == 0 {
+		return "", nil
+	}
+	seen := map[int64]bool{}
+	out := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	rows, err := a.St.ListProxies()
+	if err != nil {
+		return err.Error(), nil
+	}
+	exist := make(map[int64]bool, len(rows))
+	for _, p := range rows {
+		exist[p.ID] = true
+	}
+	for _, id := range out {
+		if !exist[id] {
+			return "unknown proxy id " + strconv.FormatInt(id, 10), nil
+		}
+	}
+	return "", out
 }
 
 func (a *Admin) handleDeleteProvider(w http.ResponseWriter, r *http.Request) {
@@ -572,7 +621,10 @@ func (a *Admin) handleCheckKey(w http.ResponseWriter, r *http.Request) {
 	}
 	p.SetHeaders(req, k.Plaintext, nil)
 	start := time.Now()
-	resp, err := p.Client.Do(req)
+	// follow the provider's egress pool so the check exercises the same
+	// path the proxy hot path uses
+	checkClient, _ := p.PickClient(time.Now().UnixMilli())
+	resp, err := checkClient.Do(req)
 	latencyMS := time.Since(start).Milliseconds()
 	type checkResult struct {
 		OK        bool   `json:"ok"`
@@ -636,6 +688,290 @@ func (a *Admin) handleDeleteKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// ---- egress proxies ----
+
+// proxyView is the admin JSON for one proxy. The URL and its credentials are
+// never included; scheme and host are the non-secret display copies.
+type proxyView struct {
+	ID               int64    `json:"id"`
+	Name             string   `json:"name"`
+	Scheme           string   `json:"scheme"`
+	Host             string   `json:"host"`
+	Enabled          bool     `json:"enabled"`
+	CreatedAt        int64    `json:"created_at"`
+	Calls            int64    `json:"calls"`
+	Errors           int64    `json:"errors"`
+	CooldownRemainMS int64    `json:"cooldown_remain_ms"`
+	UsedBy           []string `json:"used_by"`
+}
+
+func (a *Admin) handleListProxies(w http.ResponseWriter, r *http.Request) {
+	rows, err := a.St.ListProxies()
+	if err != nil {
+		errJSON(w, err)
+		return
+	}
+	// configured references, not just active pools: a disabled proxy that is
+	// still pinned on providers must remain visible in the UI
+	provs, err := a.St.ListProviders()
+	if err != nil {
+		errJSON(w, err)
+		return
+	}
+	usedBy := map[int64][]string{}
+	for _, p := range provs {
+		for _, pid := range p.ProxyIDs {
+			usedBy[pid] = append(usedBy[pid], p.Name)
+		}
+	}
+	out := make([]proxyView, 0, len(rows))
+	for _, row := range rows {
+		st := a.Mgr.ProxyState(row.ID)
+		v := proxyView{ID: row.ID, Name: row.Name, Scheme: row.Scheme, Host: row.Host,
+			Enabled: row.Enabled, CreatedAt: row.CreatedAt,
+			Calls: st.Calls, Errors: st.Errors, CooldownRemainMS: st.CooldownRemainMS,
+			UsedBy: usedBy[row.ID]}
+		if v.UsedBy == nil {
+			v.UsedBy = []string{}
+		}
+		out = append(out, v)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (a *Admin) handleCreateProxy(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name    string `json:"name"`
+		URL     string `json:"url"`
+		Enabled *bool  `json:"enabled"`
+	}
+	if !jsonBody(w, r, &req) {
+		return
+	}
+	if req.Name == "" || strings.TrimSpace(req.URL) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name and url required"})
+		return
+	}
+	u, err := egress.Parse(req.URL)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	enc, err := a.Cipher.Encrypt([]byte(u.String())) // store the normalized form
+	if err != nil {
+		errJSON(w, err)
+		return
+	}
+	p := &store.Proxy{Name: req.Name, Scheme: u.Scheme, Host: u.Host,
+		URLEncrypted: enc, Enabled: req.Enabled == nil || *req.Enabled}
+	if err := a.St.CreateProxy(p); err != nil {
+		errJSON(w, err)
+		return
+	}
+	if err := a.rebuild(); err != nil {
+		errJSON(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+
+func (a *Admin) handleUpdateProxy(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r, "id")
+	if !ok {
+		http.Error(w, `{"error":"bad id"}`, http.StatusBadRequest)
+		return
+	}
+	var req struct {
+		Name    *string `json:"name"`
+		URL     *string `json:"url"`
+		Enabled *bool   `json:"enabled"`
+	}
+	if !jsonBody(w, r, &req) {
+		return
+	}
+	rows, err := a.St.ListProxies()
+	if err != nil {
+		errJSON(w, err)
+		return
+	}
+	var cur *store.Proxy
+	for i := range rows {
+		if rows[i].ID == id {
+			cur = &rows[i]
+			break
+		}
+	}
+	if cur == nil {
+		errJSON(w, store.ErrNotFound)
+		return
+	}
+	// omitted fields keep their stored values; a nil URLEncrypted tells the
+	// store to keep the sealed secret
+	upd := store.Proxy{ID: id, Name: cur.Name, Enabled: cur.Enabled}
+	if req.Name != nil {
+		upd.Name = strings.TrimSpace(*req.Name)
+	}
+	if upd.Name == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name required"})
+		return
+	}
+	if req.Enabled != nil {
+		upd.Enabled = *req.Enabled
+	}
+	if req.URL != nil && strings.TrimSpace(*req.URL) != "" {
+		u, err := egress.Parse(*req.URL)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		enc, err := a.Cipher.Encrypt([]byte(u.String()))
+		if err != nil {
+			errJSON(w, err)
+			return
+		}
+		upd.Scheme, upd.Host, upd.URLEncrypted = u.Scheme, u.Host, enc
+	}
+	if err := a.St.UpdateProxy(&upd); err != nil {
+		errJSON(w, err)
+		return
+	}
+	if err := a.rebuild(); err != nil {
+		errJSON(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (a *Admin) handleDeleteProxy(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r, "id")
+	if !ok {
+		http.Error(w, `{"error":"bad id"}`, http.StatusBadRequest)
+		return
+	}
+	if err := a.St.DeleteProxy(id); err != nil {
+		errJSON(w, err)
+		return
+	}
+	// scrub the id from every provider pool; unknown ids are ignored at
+	// build time anyway, but keeping the config clean avoids surprises
+	if provs, err := a.St.ListProviders(); err == nil {
+		for _, p := range provs {
+			kept := make([]int64, 0, len(p.ProxyIDs))
+			for _, pid := range p.ProxyIDs {
+				if pid != id {
+					kept = append(kept, pid)
+				}
+			}
+			if len(kept) != len(p.ProxyIDs) {
+				p.ProxyIDs = kept
+				if err := a.St.UpdateProvider(&p); err != nil {
+					errJSON(w, err)
+					return
+				}
+			}
+		}
+	}
+	if err := a.rebuild(); err != nil {
+		errJSON(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// handleCheckProxy verifies the tunnel by issuing one GET through the proxy.
+// Any HTTP response proves the tunnel works (401 from the target is still a
+// working proxy); only connect errors fail. The decrypted URL never leaves
+// the process.
+func (a *Admin) handleCheckProxy(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r, "id")
+	if !ok {
+		http.Error(w, `{"error":"bad id"}`, http.StatusBadRequest)
+		return
+	}
+	var req struct {
+		URL string `json:"url"`
+	}
+	if body, _ := io.ReadAll(io.LimitReader(r.Body, 4096)); len(body) > 0 {
+		if err := json.Unmarshal(body, &req); err != nil {
+			http.Error(w, `{"error":"invalid json"}`, http.StatusBadRequest)
+			return
+		}
+	}
+	target := strings.TrimSpace(req.URL)
+	if target == "" {
+		target = "https://api.openai.com/v1/models"
+	}
+	tu, err := url.Parse(target)
+	if err != nil || tu.Scheme == "" || tu.Host == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid target url"})
+		return
+	}
+	rows, err := a.St.ListProxies()
+	if err != nil {
+		errJSON(w, err)
+		return
+	}
+	var row *store.Proxy
+	for i := range rows {
+		if rows[i].ID == id {
+			row = &rows[i]
+			break
+		}
+	}
+	if row == nil {
+		errJSON(w, store.ErrNotFound)
+		return
+	}
+	raw, err := a.Cipher.Decrypt(row.URLEncrypted)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not decrypt the stored proxy url"})
+		return
+	}
+	// prefer the snapshot's cached client (the same one the hot path uses);
+	// fall back to a fresh build for proxies missing from the snapshot
+	var client *http.Client
+	if snap := a.Mgr.Load(); snap != nil {
+		client = snap.Proxies[id].Client
+	}
+	if client == nil {
+		u, perr := egress.Parse(string(raw))
+		if perr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "stored proxy url is invalid"})
+			return
+		}
+		client, err = egress.Client(u)
+		if err != nil {
+			errJSON(w, err)
+			return
+		}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	reqUp, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid target url"})
+		return
+	}
+	start := time.Now()
+	resp, err := client.Do(reqUp)
+	latencyMS := time.Since(start).Milliseconds()
+	type checkResult struct {
+		OK        bool   `json:"ok"`
+		Status    int    `json:"status"`
+		Detail    string `json:"detail"`
+		LatencyMS int64  `json:"latency_ms"`
+	}
+	if err != nil {
+		writeJSON(w, http.StatusOK, checkResult{OK: false, Status: 0,
+			Detail: "connect error: " + clip(err.Error(), 160), LatencyMS: latencyMS})
+		return
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	writeJSON(w, http.StatusOK, checkResult{OK: true, Status: resp.StatusCode,
+		Detail: resp.Status, LatencyMS: latencyMS})
 }
 
 // ---- models (provider catalog) ----
@@ -764,7 +1100,9 @@ func (a *Admin) handleFetchModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.SetHeaders(req, key.Plaintext, nil)
-	resp, err := p.Client.Do(req)
+	// follow the provider's egress pool (same path as the proxy hot path)
+	fetchClient, _ := p.PickClient(time.Now().UnixMilli())
+	resp, err := fetchClient.Do(req)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
@@ -1489,6 +1827,42 @@ func (a *Admin) handleHealth(w http.ResponseWriter, r *http.Request) {
 		}
 		return keys[i].Calls > keys[j].Calls
 	})
+	type proxyHealth struct {
+		ID               int64    `json:"id"`
+		Name             string   `json:"name"`
+		Scheme           string   `json:"scheme"`
+		Host             string   `json:"host"`
+		Enabled          bool     `json:"enabled"`
+		Calls            int64    `json:"calls"`
+		Errors           int64    `json:"errors"`
+		CooldownRemainMS int64    `json:"cooldown_remain_ms"`
+		UsedBy           []string `json:"used_by"`
+	}
+	proxies := make([]proxyHealth, 0, len(snap.Proxies))
+	usedBy := map[int64][]string{}
+	for _, p := range snap.Providers {
+		for _, px := range p.Proxies {
+			usedBy[px.ID] = append(usedBy[px.ID], p.Name)
+		}
+	}
+	now := time.Now().UnixMilli()
+	for _, px := range snap.Proxies {
+		calls, errs := px.Breaker.Stats()
+		v := proxyHealth{ID: px.ID, Name: px.Name, Scheme: px.Scheme, Host: px.Host,
+			Enabled: px.Enabled, UsedBy: usedBy[px.ID],
+			Calls: calls, Errors: errs,
+			CooldownRemainMS: px.Breaker.CooldownRemainingMS(now)}
+		if v.UsedBy == nil {
+			v.UsedBy = []string{}
+		}
+		proxies = append(proxies, v)
+	}
+	sort.Slice(proxies, func(i, j int) bool {
+		if proxies[i].CooldownRemainMS > 0 != (proxies[j].CooldownRemainMS > 0) {
+			return proxies[i].CooldownRemainMS > 0
+		}
+		return proxies[i].Calls > proxies[j].Calls
+	})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ready":     true,
 		"providers": len(snap.Providers),
@@ -1496,6 +1870,7 @@ func (a *Admin) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"combos":    len(snap.Combos),
 		"endpoints": len(snap.Endpoints),
 		"keys":      keys,
+		"proxies":   proxies,
 	})
 }
 

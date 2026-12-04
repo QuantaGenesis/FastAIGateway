@@ -39,7 +39,7 @@ func (s *Store) SetAdminPasswordHash(hash string) error {
 // ---- providers ----
 
 func (s *Store) ListProviders() ([]Provider, error) {
-	rows, err := s.db.Query(`SELECT id,name,base_url,protocol,auth_header,extra_headers,enabled,created_at,max_inflight FROM providers ORDER BY id`)
+	rows, err := s.db.Query(`SELECT id,name,base_url,protocol,auth_header,extra_headers,enabled,created_at,max_inflight,proxy_ids FROM providers ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -47,11 +47,12 @@ func (s *Store) ListProviders() ([]Provider, error) {
 	out := []Provider{}
 	for rows.Next() {
 		var p Provider
-		var hdrs string
-		if err := rows.Scan(&p.ID, &p.Name, &p.BaseURL, &p.Protocol, &p.AuthHeader, &hdrs, &p.Enabled, &p.CreatedAt, &p.MaxInflight); err != nil {
+		var hdrs, proxyIDs string
+		if err := rows.Scan(&p.ID, &p.Name, &p.BaseURL, &p.Protocol, &p.AuthHeader, &hdrs, &p.Enabled, &p.CreatedAt, &p.MaxInflight, &proxyIDs); err != nil {
 			return nil, err
 		}
 		p.ExtraHeaders = decodeHeaders(hdrs)
+		p.ProxyIDs = decodeIDList(proxyIDs)
 		out = append(out, p)
 	}
 	return out, rows.Err()
@@ -59,8 +60,8 @@ func (s *Store) ListProviders() ([]Provider, error) {
 
 func (s *Store) CreateProvider(p *Provider) error {
 	hdrs, _ := json.Marshal(p.ExtraHeaders)
-	res, err := s.db.Exec(`INSERT INTO providers(name,base_url,protocol,auth_header,extra_headers,enabled,created_at,max_inflight)
-		VALUES(?,?,?,?,?,?,?,?)`, p.Name, p.BaseURL, p.Protocol, p.AuthHeader, string(hdrs), p.Enabled, now(), p.MaxInflight)
+	res, err := s.db.Exec(`INSERT INTO providers(name,base_url,protocol,auth_header,extra_headers,enabled,created_at,max_inflight,proxy_ids)
+		VALUES(?,?,?,?,?,?,?,?,?)`, p.Name, p.BaseURL, p.Protocol, p.AuthHeader, string(hdrs), p.Enabled, now(), p.MaxInflight, encodeIDList(p.ProxyIDs))
 	if err != nil {
 		return err
 	}
@@ -71,8 +72,8 @@ func (s *Store) CreateProvider(p *Provider) error {
 
 func (s *Store) UpdateProvider(p *Provider) error {
 	hdrs, _ := json.Marshal(p.ExtraHeaders)
-	res, err := s.db.Exec(`UPDATE providers SET name=?,base_url=?,protocol=?,auth_header=?,extra_headers=?,enabled=?,max_inflight=? WHERE id=?`,
-		p.Name, p.BaseURL, p.Protocol, p.AuthHeader, string(hdrs), p.Enabled, p.MaxInflight, p.ID)
+	res, err := s.db.Exec(`UPDATE providers SET name=?,base_url=?,protocol=?,auth_header=?,extra_headers=?,enabled=?,max_inflight=?,proxy_ids=? WHERE id=?`,
+		p.Name, p.BaseURL, p.Protocol, p.AuthHeader, string(hdrs), p.Enabled, p.MaxInflight, encodeIDList(p.ProxyIDs), p.ID)
 	if err != nil {
 		return err
 	}
@@ -223,6 +224,72 @@ func (s *Store) ListAllProviderKeyIDs() (map[int64]int64, error) {
 		out[id] = pid
 	}
 	return out, rows.Err()
+}
+
+// ---- egress proxies ----
+
+func (s *Store) ListProxies() ([]Proxy, error) {
+	rows, err := s.db.Query(`SELECT id,name,scheme,host,url_encrypted,enabled,created_at FROM proxies ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Proxy{}
+	for rows.Next() {
+		var p Proxy
+		if err := rows.Scan(&p.ID, &p.Name, &p.Scheme, &p.Host, &p.URLEncrypted, &p.Enabled, &p.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) CreateProxy(p *Proxy) error {
+	res, err := s.db.Exec(`INSERT INTO proxies(name,scheme,host,url_encrypted,enabled,created_at)
+		VALUES(?,?,?,?,?,?)`, p.Name, p.Scheme, p.Host, p.URLEncrypted, p.Enabled, now())
+	if err != nil {
+		return err
+	}
+	p.ID, _ = res.LastInsertId()
+	p.CreatedAt = now()
+	return nil
+}
+
+// UpdateProxy keeps the stored secret when URLEncrypted is nil (an edit that
+// omitted the URL), and updates Scheme/Host only together with a new URL.
+func (s *Store) UpdateProxy(p *Proxy) error {
+	if p.URLEncrypted == nil {
+		res, err := s.db.Exec(`UPDATE proxies SET name=?,enabled=? WHERE id=?`, p.Name, p.Enabled, p.ID)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	}
+	res, err := s.db.Exec(`UPDATE proxies SET name=?,scheme=?,host=?,url_encrypted=?,enabled=? WHERE id=?`,
+		p.Name, p.Scheme, p.Host, p.URLEncrypted, p.Enabled, p.ID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) DeleteProxy(id int64) error {
+	res, err := s.db.Exec(`DELETE FROM proxies WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // ---- models (provider catalog) ----

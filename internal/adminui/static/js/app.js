@@ -5,6 +5,7 @@
   const NAV = [
     { route: "#/dashboard", label: "Dashboard", icon: "dashboard" },
     { route: "#/providers", label: "Providers", icon: "providers" },
+    { route: "#/proxies", label: "Proxies", icon: "proxies" },
     { route: "#/combos", label: "Combos", icon: "combos" },
     { route: "#/keys", label: "API Keys", icon: "keys" },
   ];
@@ -14,6 +15,7 @@
     { pattern: /^#\/dashboard$/, page: "dashboard" },
     { pattern: /^#\/providers$/, page: "providers" },
     { pattern: /^#\/providers\/(\d+)$/, page: "providerDetail" },
+    { pattern: /^#\/proxies$/, page: "proxies" },
     { pattern: /^#\/combos$/, page: "combos" },
     { pattern: /^#\/keys$/, page: "keys" },
   ];

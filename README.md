@@ -7,6 +7,9 @@ memory and ships with an admin UI in a single binary.
   and API keys with strategies such as failover, weighted routing, and round robin.
 - **API support** — OpenAI Chat Completions, Responses, and Embeddings.
   Anthropic Messages and token counting. Chat streams can bridge both formats.
+- **Egress proxies** — send upstream traffic through HTTP/HTTPS/SOCKS5
+  proxies. Multiple proxies per provider rotate round-robin and fail over
+  automatically; credentials are encrypted at rest. See `PROXY_DESIGN.md`.
 - **Admin** — discover models, manage encrypted keys and client quotas, track
   usage, and copy ready-to-run cURL, Python, and Node.js requests.
 
@@ -25,6 +28,23 @@ If you set `listen` in `config.yaml`, use that port.
 1. Add a provider and its API keys, then fetch or add models.
 2. Create a combo and set the model name clients will request.
 3. Create a client key under **API Keys** and use **Request examples** to copy a request.
+
+### Routing providers through proxies
+
+Define proxies under **Proxies** as full URLs — `http://proxy.corp:8080`,
+`socks5://user:pass@10.0.0.5:1080` — then open a provider and assign one or
+more to its **Egress proxy pool**. Every upstream call for that provider
+(inference, key checks, model discovery) goes through the pool:
+
+- members rotate round-robin per request;
+- a proxy that fails to connect gets an escalating cooldown and is skipped;
+- a pool never silently falls back to a direct connection — a configured
+  egress path is honored even when every member is cooled (the soonest to
+  recover is tried best-effort).
+
+Proxy credentials are sealed with the gateway master key and are never
+shown again after creation; edits can keep the stored URL. Use **Check** on
+a proxy to verify the tunnel with one request.
 
 ## Releases
 
