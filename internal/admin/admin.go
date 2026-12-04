@@ -1,0 +1,1376 @@
+// Package admin implements the admin surface: session auth, CRUD for
+// providers/keys/models/combinations/endpoint keys, model auto-discovery,
+// the combination test endpoint, stats, and health views. Mutations go to
+// SQLite and then rebuild the routing snapshot; reads are served from
+// memory and the pre-aggregated usage tables.
+package admin
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/crypto/bcrypt"
+
+	"fastgateway/internal/crypto"
+	"fastgateway/internal/route"
+	"fastgateway/internal/state"
+	"fastgateway/internal/store"
+	"fastgateway/internal/usage"
+)
+
+type Admin struct {
+	St     *store.Store
+	Mgr    *state.Manager
+	Usage  *usage.Aggregator
+	Cipher *crypto.Cipher
+	Sticky *route.StickyCache
+
+	mu         sync.Mutex
+	sessions   map[string]time.Time
+	loginFails map[string]*failWindow
+}
+
+type failWindow struct {
+	count int
+	start time.Time
+}
+
+func New(st *store.Store, mgr *state.Manager, u *usage.Aggregator, c *crypto.Cipher, sticky *route.StickyCache) *Admin {
+	return &Admin{
+		St: st, Mgr: mgr, Usage: u, Cipher: c, Sticky: sticky,
+		sessions:   map[string]time.Time{},
+		loginFails: map[string]*failWindow{},
+	}
+}
+
+// BootstrapPassword ensures an admin password hash exists. Returns the
+// plaintext only when it generates a new one (to print once).
+func (a *Admin) BootstrapPassword(configured string) (generated string, err error) {
+	h, err := a.St.GetAdminPasswordHash()
+	if err != nil {
+		return "", err
+	}
+	if h != "" {
+		// allow rotating the password by setting a new one via config/env
+		if configured != "" && bcrypt.CompareHashAndPassword([]byte(h), []byte(configured)) != nil {
+			nh, err := bcrypt.GenerateFromPassword([]byte(configured), bcrypt.DefaultCost)
+			if err != nil {
+				return "", err
+			}
+			return "", a.St.SetAdminPasswordHash(string(nh))
+		}
+		return "", nil
+	}
+	pw := configured
+	if pw == "" {
+		b := make([]byte, 12)
+		rand.Read(b)
+		pw = hex.EncodeToString(b)
+		generated = pw
+	}
+	nh, err := bcrypt.GenerateFromPassword([]byte(pw), bcrypt.DefaultCost)
+	if err != nil {
+		return "", err
+	}
+	return generated, a.St.SetAdminPasswordHash(string(nh))
+}
+
+// ---- middleware ----
+
+const sessionCookie = "fg_admin_session"
+
+func (a *Admin) sessionOK(r *http.Request) bool {
+	c, err := r.Cookie(sessionCookie)
+	if err != nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	exp, ok := a.sessions[c.Value]
+	if !ok || time.Now().After(exp) {
+		return false
+	}
+	return true
+}
+
+func (a *Admin) requireAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !a.sessionOK(r) {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		next(w, r)
+	}
+}
+
+// ---- routes ----
+
+func (a *Admin) Register(mux *http.ServeMux) {
+	mux.HandleFunc("GET /admin/api/me", a.handleMe)
+	mux.HandleFunc("POST /admin/api/login", a.handleLogin)
+	mux.HandleFunc("POST /admin/api/logout", a.handleLogout)
+
+	auth := func(pattern string, h http.HandlerFunc) {
+		mux.HandleFunc(pattern, a.requireAuth(h))
+	}
+	auth("GET /admin/api/providers", a.handleListProviders)
+	auth("POST /admin/api/providers", a.handleCreateProvider)
+	auth("GET /admin/api/providers/{id}", a.handleGetProvider)
+	auth("PUT /admin/api/providers/{id}", a.handleUpdateProvider)
+	auth("DELETE /admin/api/providers/{id}", a.handleDeleteProvider)
+	auth("POST /admin/api/providers/{id}/keys", a.handleAddKeys)
+	auth("POST /admin/api/providers/{id}/keys/{kid}/check", a.handleCheckKey)
+	auth("PUT /admin/api/providers/{id}/keys/{kid}", a.handleUpdateKey)
+	auth("DELETE /admin/api/providers/{id}/keys/{kid}", a.handleDeleteKey)
+	auth("POST /admin/api/providers/{id}/models/fetch", a.handleFetchModels)
+	auth("GET /admin/api/models", a.handleListModels)
+	auth("POST /admin/api/models", a.handleCreateModel)
+	auth("PUT /admin/api/models/{id}", a.handleUpdateModel)
+	auth("DELETE /admin/api/models/{id}", a.handleDeleteModel)
+	auth("GET /admin/api/providers/{id}/models", a.handleListProviderModels)
+	auth("GET /admin/api/combos", a.handleListCombos)
+	auth("POST /admin/api/combos", a.handleCreateCombo)
+	auth("PUT /admin/api/combos/{id}", a.handleUpdateCombo)
+	auth("DELETE /admin/api/combos/{id}", a.handleDeleteCombo)
+	auth("POST /admin/api/combos/{id}/test", a.handleTestCombo)
+	auth("GET /admin/api/endpoint-keys", a.handleListEndpoints)
+	auth("POST /admin/api/endpoint-keys", a.handleCreateEndpoint)
+	auth("PUT /admin/api/endpoint-keys/{id}", a.handleUpdateEndpoint)
+	auth("DELETE /admin/api/endpoint-keys/{id}", a.handleDeleteEndpoint)
+	auth("GET /admin/api/stats", a.handleStats)
+	auth("GET /admin/api/health", a.handleHealth)
+	auth("GET /admin/api/recent", a.handleRecent)
+}
+
+// ---- helpers ----
+
+func jsonBody(w http.ResponseWriter, r *http.Request, v any) bool {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(v); err != nil {
+		http.Error(w, `{"error":"invalid json: `+err.Error()+`"}`, http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(v)
+}
+
+func errJSON(w http.ResponseWriter, err error) {
+	code := http.StatusInternalServerError
+	if err == store.ErrNotFound {
+		code = http.StatusNotFound
+	}
+	http.Error(w, `{"error":"`+err.Error()+`"}`, code)
+}
+
+func pathID(r *http.Request, name string) (int64, bool) {
+	v, err := strconv.ParseInt(r.PathValue(name), 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
+// rebuild swaps in a fresh routing snapshot after a mutation.
+func (a *Admin) rebuild() error {
+	return a.Mgr.Build(a.St, func(b []byte) (string, error) {
+		p, err := a.Cipher.Decrypt(b)
+		return string(p), err
+	})
+}
+
+// ---- auth handlers ----
+
+func (a *Admin) handleLogin(w http.ResponseWriter, r *http.Request) {
+	ip := strings.Split(r.RemoteAddr, ":")[0]
+	a.mu.Lock()
+	fw := a.loginFails[ip]
+	if fw == nil || time.Since(fw.start) > time.Minute {
+		fw = &failWindow{start: time.Now()}
+		a.loginFails[ip] = fw
+	}
+	locked := fw.count >= 5
+	a.mu.Unlock()
+	if locked {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many attempts; wait a minute"})
+		return
+	}
+	var req struct {
+		Password string `json:"password"`
+	}
+	if !jsonBody(w, r, &req) {
+		return
+	}
+	h, err := a.St.GetAdminPasswordHash()
+	if err != nil {
+		errJSON(w, err)
+		return
+	}
+	if h == "" || bcrypt.CompareHashAndPassword([]byte(h), []byte(req.Password)) != nil {
+		a.mu.Lock()
+		fw := a.loginFails[ip]
+		if fw != nil {
+			fw.count++
+		}
+		a.mu.Unlock()
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "wrong password"})
+		return
+	}
+	tok := make([]byte, 24)
+	rand.Read(tok)
+	sid := hex.EncodeToString(tok)
+	a.mu.Lock()
+	a.sessions[sid] = time.Now().Add(7 * 24 * time.Hour)
+	delete(a.loginFails, ip)
+	a.mu.Unlock()
+	http.SetCookie(w, &http.Cookie{
+		Name: sessionCookie, Value: sid, Path: "/admin", HttpOnly: true,
+		SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil,
+	})
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (a *Admin) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if c, err := r.Cookie(sessionCookie); err == nil {
+		a.mu.Lock()
+		delete(a.sessions, c.Value)
+		a.mu.Unlock()
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// handleMe lets the SPA verify the session on load: 200 when the cookie is
+// valid, 401 otherwise (the SPA then shows the login page).
+func (a *Admin) handleMe(w http.ResponseWriter, r *http.Request) {
+	if !a.sessionOK(r) {
+		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "time": time.Now().Unix()})
+}
+
+// ---- providers ----
+
+type keyView struct {
+	ID               int64  `json:"id"`
+	Name             string `json:"name"`
+	Weight           int    `json:"weight"`
+	RPMLimit         int    `json:"rpm_limit"`
+	TPMLimit         int    `json:"tpm_limit"`
+	Status           string `json:"status"`
+	DisabledReason   string `json:"disabled_reason"`
+	CooldownRemainMS int64  `json:"cooldown_remain_ms"`
+}
+
+// providerView builds the JSON for one provider plus its keys (never plaintext).
+func (a *Admin) providerView(p store.Provider, snap *state.Snapshot) (map[string]any, error) {
+	keys, err := a.St.ListProviderKeys(p.ID)
+	if err != nil {
+		return nil, err
+	}
+	kvs := make([]keyView, 0, len(keys))
+	for _, k := range keys {
+		kv := keyView{ID: k.ID, Name: k.Name, Weight: k.Weight, RPMLimit: k.RPMLimit,
+			TPMLimit: k.TPMLimit, Status: k.Status, DisabledReason: k.DisabledReason}
+		if snap != nil {
+			if sk := snap.Keys[k.ID]; sk != nil {
+				kv.CooldownRemainMS = sk.Health.CooldownRemaining(time.Now().UnixMilli())
+			}
+		}
+		kvs = append(kvs, kv)
+	}
+	return map[string]any{"provider": p, "keys": kvs}, nil
+}
+
+func (a *Admin) handleListProviders(w http.ResponseWriter, r *http.Request) {
+	ps, err := a.St.ListProviders()
+	if err != nil {
+		errJSON(w, err)
+		return
+	}
+	// attach keys (no plaintext ever)
+	snap := a.Mgr.Load()
+	out := make([]map[string]any, 0, len(ps))
+	for _, p := range ps {
+		v, err := a.providerView(p, snap)
+		if err != nil {
+			errJSON(w, err)
+			return
+		}
+		out = append(out, v)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (a *Admin) handleGetProvider(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r, "id")
+	if !ok {
+		http.Error(w, `{"error":"bad id"}`, http.StatusBadRequest)
+		return
+	}
+	ps, err := a.St.ListProviders()
+	if err != nil {
+		errJSON(w, err)
+		return
+	}
+	for _, p := range ps {
+		if p.ID == id {
+			v, err := a.providerView(p, a.Mgr.Load())
+			if err != nil {
+				errJSON(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, v)
+			return
+		}
+	}
+	errJSON(w, store.ErrNotFound)
+}
+
+func (a *Admin) handleCreateProvider(w http.ResponseWriter, r *http.Request) {
+	var p store.Provider
+	if !jsonBody(w, r, &p) {
+		return
+	}
+	if p.Name == "" || p.BaseURL == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name and base_url required"})
+		return
+	}
+	if p.Protocol == "" {
+		p.Protocol = "openai"
+	}
+	if p.ExtraHeaders == nil {
+		p.ExtraHeaders = map[string]string{}
+	}
+	p.Enabled = true
+	if err := a.St.CreateProvider(&p); err != nil {
+		errJSON(w, err)
+		return
+	}
+	if err := a.rebuild(); err != nil {
+		errJSON(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+
+func (a *Admin) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r, "id")
+	if !ok {
+		http.Error(w, `{"error":"bad id"}`, http.StatusBadRequest)
+		return
+	}
+	var p store.Provider
+	if !jsonBody(w, r, &p) {
+		return
+	}
+	p.ID = id
+	if err := a.St.UpdateProvider(&p); err != nil {
+		errJSON(w, err)
+		return
+	}
+	if err := a.rebuild(); err != nil {
+		errJSON(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+
+func (a *Admin) handleDeleteProvider(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r, "id")
+	if !ok {
+		http.Error(w, `{"error":"bad id"}`, http.StatusBadRequest)
+		return
+	}
+	if err := a.St.DeleteProvider(id); err != nil {
+		errJSON(w, err)
+		return
+	}
+	if err := a.rebuild(); err != nil {
+		errJSON(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// ---- provider keys ----
+
+func (a *Admin) handleAddKeys(w http.ResponseWriter, r *http.Request) {
+	pid, ok := pathID(r, "id")
+	if !ok {
+		http.Error(w, `{"error":"bad id"}`, http.StatusBadRequest)
+		return
+	}
+	var req struct {
+		Keys   []string `json:"keys"`
+		Name   string   `json:"name"`
+		Weight int      `json:"weight"`
+		RPM    int      `json:"rpm_limit"`
+		TPM    int      `json:"tpm_limit"`
+	}
+	if !jsonBody(w, r, &req) || len(req.Keys) == 0 {
+		http.Error(w, `{"error":"keys[] required"}`, http.StatusBadRequest)
+		return
+	}
+	if req.Weight <= 0 {
+		req.Weight = 1
+	}
+	entries := make([]store.KeyEntry, 0, len(req.Keys))
+	for _, k := range req.Keys {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			continue
+		}
+		enc, err := a.Cipher.Encrypt([]byte(k))
+		if err != nil {
+			errJSON(w, err)
+			return
+		}
+		entries = append(entries, store.KeyEntry{Name: req.Name, Enc: enc, Weight: req.Weight, RPM: req.RPM, TPM: req.TPM})
+	}
+	ids, err := a.St.CreateProviderKeys(pid, entries)
+	if err != nil {
+		errJSON(w, err)
+		return
+	}
+	if err := a.rebuild(); err != nil {
+		errJSON(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ids": ids})
+}
+
+func (a *Admin) handleUpdateKey(w http.ResponseWriter, r *http.Request) {
+	_, ok := pathID(r, "id")
+	kid, ok2 := pathID(r, "kid")
+	if !ok || !ok2 {
+		http.Error(w, `{"error":"bad id"}`, http.StatusBadRequest)
+		return
+	}
+	var req struct {
+		Status *string `json:"status"`
+		Weight *int    `json:"weight"`
+		RPM    *int    `json:"rpm_limit"`
+		TPM    *int    `json:"tpm_limit"`
+	}
+	if !jsonBody(w, r, &req) {
+		return
+	}
+	if req.Status != nil {
+		reason := ""
+		if *req.Status == "disabled" {
+			reason = "disabled by admin"
+		}
+		if err := a.St.UpdateProviderKeyStatus(kid, *req.Status, reason); err != nil {
+			errJSON(w, err)
+			return
+		}
+	}
+	if req.Weight != nil || req.RPM != nil || req.TPM != nil {
+		// fetch current to merge partial updates
+		all, err := a.St.ListProviderKeys(pathIDOrZero(r))
+		if err != nil {
+			errJSON(w, err)
+			return
+		}
+		var cur *store.ProviderKey
+		for i := range all {
+			if all[i].ID == kid {
+				cur = &all[i]
+				break
+			}
+		}
+		if cur == nil {
+			errJSON(w, store.ErrNotFound)
+			return
+		}
+		wgt, rpm, tpm := cur.Weight, cur.RPMLimit, cur.TPMLimit
+		if req.Weight != nil {
+			wgt = *req.Weight
+		}
+		if req.RPM != nil {
+			rpm = *req.RPM
+		}
+		if req.TPM != nil {
+			tpm = *req.TPM
+		}
+		if err := a.St.UpdateProviderKeyLimits(kid, wgt, rpm, tpm); err != nil {
+			errJSON(w, err)
+			return
+		}
+	}
+	if err := a.rebuild(); err != nil {
+		errJSON(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func pathIDOrZero(r *http.Request) int64 {
+	v, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		return 0
+	}
+	return v
+}
+
+// handleCheckKey verifies one provider key against its upstream with a
+// lightweight GET /v1/models call (the same auth-header rules as the proxy
+// path). The decrypted key never leaves the process; the admin only gets
+// the verdict. Purely diagnostic: no health/cooldown side effects.
+func (a *Admin) handleCheckKey(w http.ResponseWriter, r *http.Request) {
+	pid, ok := pathID(r, "id")
+	if !ok {
+		http.Error(w, `{"error":"bad id"}`, http.StatusBadRequest)
+		return
+	}
+	kid, ok := pathID(r, "kid")
+	if !ok {
+		http.Error(w, `{"error":"bad key id"}`, http.StatusBadRequest)
+		return
+	}
+	snap := a.Mgr.Load()
+	if snap == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway not ready"})
+		return
+	}
+	p := snap.Providers[pid]
+	if p == nil {
+		errJSON(w, store.ErrNotFound)
+		return
+	}
+	k := snap.Keys[kid]
+	if k == nil || k.ProviderID != pid {
+		errJSON(w, store.ErrNotFound)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		p.URL("/v1/models"), nil)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad upstream url"})
+		return
+	}
+	p.SetHeaders(req, k.Plaintext, nil)
+	start := time.Now()
+	resp, err := p.Client.Do(req)
+	latencyMS := time.Since(start).Milliseconds()
+	type checkResult struct {
+		OK        bool   `json:"ok"`
+		Status    int    `json:"status"`
+		Detail    string `json:"detail"`
+		LatencyMS int64  `json:"latency_ms"`
+	}
+	if err != nil {
+		writeJSON(w, http.StatusOK, checkResult{OK: false, Status: 0,
+			Detail: "connect error: " + clip(err.Error(), 120), LatencyMS: latencyMS})
+		return
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+
+	res := checkResult{Status: resp.StatusCode, LatencyMS: latencyMS, OK: resp.StatusCode < 400}
+	switch {
+	case resp.StatusCode == 200:
+		var list struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		if json.Unmarshal(body, &list) == nil && len(list.Data) > 0 {
+			res.Detail = strconv.Itoa(len(list.Data)) + " models"
+		} else {
+			res.Detail = http.StatusText(resp.StatusCode)
+		}
+	default:
+		res.Detail = strings.TrimSpace(string(body))
+		if strings.HasPrefix(res.Detail, "<") {
+			res.Detail = "non-JSON error response" // HTML error page, not useful verbatim
+		}
+		res.Detail = clip(res.Detail, 120)
+		if res.Detail == "" {
+			res.Detail = http.StatusText(resp.StatusCode)
+		}
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func clip(s string, n int) string {
+	if len(s) > n {
+		return s[:n]
+	}
+	return s
+}
+
+func (a *Admin) handleDeleteKey(w http.ResponseWriter, r *http.Request) {
+	kid, ok := pathID(r, "kid")
+	if !ok {
+		http.Error(w, `{"error":"bad id"}`, http.StatusBadRequest)
+		return
+	}
+	if err := a.St.DeleteProviderKey(kid); err != nil {
+		errJSON(w, err)
+		return
+	}
+	if err := a.rebuild(); err != nil {
+		errJSON(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// ---- models (provider catalog) ----
+
+func (a *Admin) handleListModels(w http.ResponseWriter, r *http.Request) {
+	ms, err := a.St.ListModels()
+	if err != nil {
+		errJSON(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, ms)
+}
+
+func (a *Admin) handleListProviderModels(w http.ResponseWriter, r *http.Request) {
+	pid, ok := pathID(r, "id")
+	if !ok {
+		http.Error(w, `{"error":"bad id"}`, http.StatusBadRequest)
+		return
+	}
+	ms, err := a.St.ListProviderModels(pid)
+	if err != nil {
+		errJSON(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, ms)
+}
+
+func (a *Admin) handleCreateModel(w http.ResponseWriter, r *http.Request) {
+	var m store.Model
+	if !jsonBody(w, r, &m) {
+		return
+	}
+	if m.ProviderID == 0 || m.Name == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "provider_id and name required"})
+		return
+	}
+	m.Enabled = true
+	if err := a.St.CreateModel(&m); err != nil {
+		errJSON(w, err)
+		return
+	}
+	if err := a.rebuild(); err != nil {
+		errJSON(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, m)
+}
+
+func (a *Admin) handleUpdateModel(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r, "id")
+	if !ok {
+		http.Error(w, `{"error":"bad id"}`, http.StatusBadRequest)
+		return
+	}
+	var m store.Model
+	if !jsonBody(w, r, &m) {
+		return
+	}
+	m.ID = id
+	if err := a.St.UpdateModel(&m); err != nil {
+		errJSON(w, err)
+		return
+	}
+	if err := a.rebuild(); err != nil {
+		errJSON(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, m)
+}
+
+func (a *Admin) handleDeleteModel(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r, "id")
+	if !ok {
+		http.Error(w, `{"error":"bad id"}`, http.StatusBadRequest)
+		return
+	}
+	if err := a.St.DeleteModel(id); err != nil {
+		errJSON(w, err)
+		return
+	}
+	if err := a.rebuild(); err != nil {
+		errJSON(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// model fetch: call the provider's /v1/models with its first active key and
+// upsert model rows (source='fetched').
+
+type fetchModelsResp struct {
+	Data []struct {
+		ID string `json:"id"`
+	} `json:"data"`
+}
+
+func (a *Admin) handleFetchModels(w http.ResponseWriter, r *http.Request) {
+	pid, ok := pathID(r, "id")
+	if !ok {
+		http.Error(w, `{"error":"bad id"}`, http.StatusBadRequest)
+		return
+	}
+	snap := a.Mgr.Load()
+	p := snap.Providers[pid]
+	if p == nil {
+		errJSON(w, store.ErrNotFound)
+		return
+	}
+	nowMS := time.Now().UnixMilli()
+	var key *state.Key
+	for _, k := range p.Keys {
+		if k.Available(nowMS) {
+			key = k
+			break
+		}
+	}
+	if key == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "no active key for provider"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.URL("/v1/models"), nil)
+	if err != nil {
+		errJSON(w, err)
+		return
+	}
+	p.SetHeaders(req, key.Plaintext, nil)
+	resp, err := p.Client.Do(req)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		writeJSON(w, resp.StatusCode, map[string]string{"error": "upstream /v1/models returned " + resp.Status})
+		return
+	}
+	var fr fetchModelsResp
+	if err := json.NewDecoder(resp.Body).Decode(&fr); err != nil {
+		errJSON(w, err)
+		return
+	}
+	var ms []store.Model
+	for _, d := range fr.Data {
+		if d.ID == "" {
+			continue
+		}
+		ms = append(ms, store.Model{Name: d.ID, ProviderID: pid, Enabled: true})
+	}
+	created, err := a.St.UpsertFetchedModels(ms)
+	if err != nil {
+		errJSON(w, err)
+		return
+	}
+	if err := a.rebuild(); err != nil {
+		errJSON(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "created": created, "total": len(ms)})
+}
+
+// ---- combos ----
+
+func (a *Admin) handleListCombos(w http.ResponseWriter, r *http.Request) {
+	cs, err := a.St.ListCombos()
+	if err != nil {
+		errJSON(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, cs)
+}
+
+var strategies = map[string]bool{
+	"failover": true, "fill_first": true, "round_robin": true, "weighted": true,
+	"random": true, "least_used": true, "latency": true, "cost": true, "sticky": true,
+}
+
+// validCombo normalizes defaults and checks that every step references a
+// model of its provider and keys that belong to that provider.
+func (a *Admin) validCombo(c *store.Combo) string {
+	if !strategies[c.Strategy] {
+		return "unknown strategy"
+	}
+	if c.Name == "" || c.Serves == "" {
+		return "name and serves required"
+	}
+	if len(c.Steps) == 0 {
+		return "at least one step required"
+	}
+	if c.MaxAttempts <= 0 {
+		c.MaxAttempts = 3
+	}
+	if c.TimeoutMS <= 0 {
+		c.TimeoutMS = 300000
+	}
+	if c.StickyTTL <= 0 {
+		c.StickyTTL = 600
+	}
+	models, err := a.St.ListModels()
+	if err != nil {
+		return err.Error()
+	}
+	byID := make(map[int64]store.Model, len(models))
+	for _, m := range models {
+		byID[m.ID] = m
+	}
+	keys, err := a.St.ListAllProviderKeyIDs()
+	if err != nil {
+		return err.Error()
+	}
+	for i := range c.Steps {
+		st := &c.Steps[i]
+		if st.Tier < 0 || st.KeyPolicy != "" && st.KeyPolicy != "weighted" && st.KeyPolicy != "ordered" {
+			return "invalid tier or key policy"
+		}
+		m, ok := byID[st.ModelID]
+		if !ok {
+			return "step references unknown model"
+		}
+		if st.ProviderID == 0 {
+			st.ProviderID = m.ProviderID
+		}
+		if m.ProviderID != st.ProviderID {
+			return "step model does not belong to the selected provider"
+		}
+		for _, kid := range st.KeyIDs {
+			pid, ok := keys[kid]
+			if !ok || pid != st.ProviderID {
+				return "step references a key of another provider"
+			}
+		}
+		if st.Weight <= 0 {
+			st.Weight = 1
+		}
+		st.Position = i
+	}
+	return ""
+}
+
+func (a *Admin) handleCreateCombo(w http.ResponseWriter, r *http.Request) {
+	var c store.Combo
+	if !jsonBody(w, r, &c) {
+		return
+	}
+	if msg := a.validCombo(&c); msg != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
+		return
+	}
+	c.Enabled = true
+	if err := a.St.CreateCombo(&c); err != nil {
+		errJSON(w, err)
+		return
+	}
+	if err := a.rebuild(); err != nil {
+		errJSON(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, c)
+}
+
+func (a *Admin) handleUpdateCombo(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r, "id")
+	if !ok {
+		http.Error(w, `{"error":"bad id"}`, http.StatusBadRequest)
+		return
+	}
+	var c store.Combo
+	if !jsonBody(w, r, &c) {
+		return
+	}
+	c.ID = id
+	if msg := a.validCombo(&c); msg != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
+		return
+	}
+	if err := a.St.UpdateCombo(&c); err != nil {
+		errJSON(w, err)
+		return
+	}
+	if err := a.rebuild(); err != nil {
+		errJSON(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, c)
+}
+
+func (a *Admin) handleDeleteCombo(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r, "id")
+	if !ok {
+		http.Error(w, `{"error":"bad id"}`, http.StatusBadRequest)
+		return
+	}
+	if err := a.St.DeleteCombo(id); err != nil {
+		errJSON(w, err)
+		return
+	}
+	if err := a.rebuild(); err != nil {
+		errJSON(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// handleTestCombo shows the ordered candidate plan a request would take,
+// with current per-step latency EWMA and key availability.
+func (a *Admin) handleTestCombo(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r, "id")
+	if !ok {
+		http.Error(w, `{"error":"bad id"}`, http.StatusBadRequest)
+		return
+	}
+	snap := a.Mgr.Load()
+	combo := snap.Combos[id]
+	if combo == nil {
+		errJSON(w, store.ErrNotFound)
+		return
+	}
+	rctx := &route.ReqCtx{Preview: true, SessionID: r.Header.Get("X-Session-ID")}
+	plan := route.Order(combo, combo.Steps, rctx, a.Sticky)
+	nowMS := time.Now().UnixMilli()
+	type stepView struct {
+		Tier        int     `json:"tier"`
+		KeyPolicy   string  `json:"key_policy"`
+		Unavailable string  `json:"unavailable,omitempty"`
+		Position    int     `json:"position"`
+		Model       string  `json:"model"`
+		Provider    string  `json:"provider"`
+		Protocol    string  `json:"protocol"`
+		Keys        string  `json:"keys"`
+		Weight      int64   `json:"weight"`
+		EwmaTTFBMS  float64 `json:"ewma_ttfb_ms"`
+		KeysActive  int     `json:"keys_active"`
+		KeysCooled  int     `json:"keys_cooled"`
+	}
+	steps := make([]stepView, 0, len(plan))
+	for i, s := range plan {
+		v := stepView{Tier: s.Tier, KeyPolicy: s.KeyPolicy,
+			Position: i + 1,
+			Model:    s.Model.Name,
+			Provider: s.Provider.Name, Protocol: s.Provider.Protocol,
+			Keys:   fmt.Sprintf("%d/%d", len(s.Keys), len(s.Provider.Keys)),
+			Weight: s.Weight, EwmaTTFBMS: s.Latency.Get(),
+		}
+		for _, k := range s.Keys {
+			if k.Available(nowMS) && k.RateOK() {
+				v.KeysActive++
+			} else {
+				v.KeysCooled++
+			}
+		}
+		switch op := r.URL.Query().Get("operation"); {
+		case (op == "responses" || op == "embeddings") && s.Provider.Protocol != "openai":
+			v.Unavailable = "Requires OpenAI"
+		case op == "count_tokens" && s.Provider.Protocol != "anthropic":
+			v.Unavailable = "Requires Anthropic"
+		case v.KeysActive == 0:
+			v.Unavailable = "No eligible key"
+		default:
+			v.Unavailable = s.Provider.Runtime.Unavailable(s.Provider.MaxInflight, nowMS)
+		}
+		steps = append(steps, v)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"combo": map[string]any{"id": combo.ID, "name": combo.Name, "serves": combo.Serves, "strategy": combo.Strategy, "max_attempts": combo.MaxAttempts},
+		"plan":  steps,
+	})
+}
+
+// ---- endpoint keys ----
+
+func (a *Admin) handleListEndpoints(w http.ResponseWriter, r *http.Request) {
+	es, err := a.St.ListEndpointKeys()
+	if err != nil {
+		errJSON(w, err)
+		return
+	}
+	snap := a.Mgr.Load()
+	type epView struct {
+		store.EndpointKey
+		QuotaUsedTokens int64 `json:"quota_used_tokens"`
+	}
+	out := make([]epView, 0, len(es))
+	for _, e := range es {
+		v := epView{EndpointKey: e}
+		if snap != nil {
+			if se := snap.Endpoints[e.ID]; se != nil {
+				v.QuotaUsedTokens = se.QuotaUsed.Load()
+			}
+		}
+		out = append(out, v)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (a *Admin) handleCreateEndpoint(w http.ResponseWriter, r *http.Request) {
+	var e store.EndpointKey
+	if !jsonBody(w, r, &e) {
+		return
+	}
+	if e.Name == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name required"})
+		return
+	}
+	raw, err := crypto.GenEndpointKey()
+	if err != nil {
+		errJSON(w, err)
+		return
+	}
+	e.KeyHash = crypto.HashKey(raw)
+	e.KeyPrefix = raw[:8]
+	e.Enabled = true
+	if err := a.St.CreateEndpointKey(&e); err != nil {
+		errJSON(w, err)
+		return
+	}
+	if err := a.rebuild(); err != nil {
+		errJSON(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "key": raw, "endpoint": e})
+}
+
+func (a *Admin) handleUpdateEndpoint(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r, "id")
+	if !ok {
+		http.Error(w, `{"error":"bad id"}`, http.StatusBadRequest)
+		return
+	}
+	es, err := a.St.ListEndpointKeys()
+	if err != nil {
+		errJSON(w, err)
+		return
+	}
+	var cur *store.EndpointKey
+	for i := range es {
+		if es[i].ID == id {
+			cur = &es[i]
+			break
+		}
+	}
+	if cur == nil {
+		errJSON(w, store.ErrNotFound)
+		return
+	}
+	var req struct {
+		Name           *string  `json:"name"`
+		RPMLimit       *int     `json:"rpm_limit"`
+		TPMLimit       *int     `json:"tpm_limit"`
+		QuotaTokens    *int64   `json:"quota_tokens"`
+		AllowedModels  []string `json:"allowed_models"`
+		DefaultComboID *int64   `json:"default_combo_id"`
+		Enabled        *bool    `json:"enabled"`
+	}
+	if !jsonBody(w, r, &req) {
+		return
+	}
+	if req.Name != nil {
+		cur.Name = *req.Name
+	}
+	if req.RPMLimit != nil {
+		cur.RPMLimit = *req.RPMLimit
+	}
+	if req.TPMLimit != nil {
+		cur.TPMLimit = *req.TPMLimit
+	}
+	if req.QuotaTokens != nil {
+		cur.QuotaTokens = *req.QuotaTokens
+	}
+	if req.AllowedModels != nil {
+		cur.AllowedModels = req.AllowedModels
+	}
+	if req.DefaultComboID != nil {
+		cur.DefaultComboID = *req.DefaultComboID
+	}
+	if req.Enabled != nil {
+		cur.Enabled = *req.Enabled
+	}
+	if err := a.St.UpdateEndpointKey(cur); err != nil {
+		errJSON(w, err)
+		return
+	}
+	if err := a.rebuild(); err != nil {
+		errJSON(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, cur)
+}
+
+func (a *Admin) handleDeleteEndpoint(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r, "id")
+	if !ok {
+		http.Error(w, `{"error":"bad id"}`, http.StatusBadRequest)
+		return
+	}
+	if err := a.St.DeleteEndpointKey(id); err != nil {
+		errJSON(w, err)
+		return
+	}
+	if err := a.rebuild(); err != nil {
+		errJSON(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// ---- stats + health ----
+
+func (a *Admin) handleStats(w http.ResponseWriter, r *http.Request) {
+	a.Usage.ReadStats(func() { a.writeStats(w, r) })
+}
+func (a *Admin) writeStats(w http.ResponseWriter, r *http.Request) {
+	rng := r.URL.Query().Get("range")
+	now := time.Now().Unix()
+	var from int64
+	switch rng {
+	case "15m":
+		from = now - 900
+	case "24h", "":
+		from = now - 86400
+	case "7d":
+		from = now - 7*86400
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "range must be 15m|24h|7d"})
+		return
+	}
+	rows, err := a.St.QueryUsage(from/60, now/60)
+	if err != nil {
+		errJSON(w, err)
+		return
+	}
+	byModel, err := a.St.QueryUsageByModel(from/60, now/60)
+	if err != nil {
+		errJSON(w, err)
+		return
+	}
+	byEndpoint, err := a.St.QueryUsageByEndpoint(from/60, now/60)
+	if err != nil {
+		errJSON(w, err)
+		return
+	}
+	// merge the live (unflushed) per-dimension buckets on top of the flushed
+	// SQLite rows, the same invariant as the per-minute merge below
+	liveBuckets := a.Usage.LiveBuckets(from/60, now/60)
+	lm := make(map[int64]int, len(byModel))
+	for i, row := range byModel {
+		lm[row.ModelID] = i
+	}
+	le := make(map[int64]int, len(byEndpoint))
+	for i, row := range byEndpoint {
+		le[row.EndpointID] = i
+	}
+	minutes := make(map[int64]int, len(rows))
+	for i, row := range rows {
+		minutes[row.Minute] = i
+	}
+	for _, b := range liveBuckets {
+		mi, ok := lm[b.ModelID]
+		if !ok {
+			mi = len(byModel)
+			lm[b.ModelID] = mi
+			byModel = append(byModel, store.UsageByModelRow{ModelID: b.ModelID})
+		}
+		m := &byModel[mi]
+		m.Requests += b.Requests
+		m.Errors += b.Errors
+		m.InputTokens += b.InTokens
+		m.OutputTokens += b.OutTokens
+		m.Cost += b.Cost
+		ei, ok := le[b.EndpointID]
+		if !ok {
+			ei = len(byEndpoint)
+			le[b.EndpointID] = ei
+			byEndpoint = append(byEndpoint, store.UsageByEndpointRow{EndpointID: b.EndpointID})
+		}
+		e := &byEndpoint[ei]
+		e.Requests += b.Requests
+		e.Errors += b.Errors
+		e.InputTokens += b.InTokens
+		e.OutputTokens += b.OutTokens
+		e.Cost += b.Cost
+		i, ok := minutes[b.Minute]
+		if !ok {
+			i = len(rows)
+			minutes[b.Minute] = i
+			rows = append(rows, store.UsageRow{Minute: b.Minute})
+		}
+		row := &rows[i]
+		row.Requests += b.Requests
+		row.Errors += b.Errors
+		row.InputTokens += b.InTokens
+		row.OutputTokens += b.OutTokens
+		row.Cost += b.Cost
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].Minute < rows[j].Minute })
+	// re-sort: live merges appended rows
+	sort.Slice(byModel, func(i, j int) bool { return byModel[i].Requests > byModel[j].Requests })
+	sort.Slice(byEndpoint, func(i, j int) bool { return byEndpoint[i].Requests > byEndpoint[j].Requests })
+	// enrich breakdown rows with names from the live snapshot; roll models
+	// up to providers server-side so the dashboard gets both dimensions.
+	snap := a.Mgr.Load()
+	type modelRow struct {
+		store.UsageByModelRow
+		ModelName    string `json:"model_name"`
+		ProviderID   int64  `json:"provider_id"`
+		ProviderName string `json:"provider_name"`
+	}
+	type providerRow struct {
+		ID        int64   `json:"id"`
+		Name      string  `json:"name"`
+		Requests  int64   `json:"requests"`
+		Errors    int64   `json:"errors"`
+		InTokens  int64   `json:"input_tokens"`
+		OutTokens int64   `json:"output_tokens"`
+		Cost      float64 `json:"cost"`
+	}
+	modelsOut := make([]modelRow, 0, len(byModel))
+	provAgg := map[int64]*providerRow{}
+	for _, m := range byModel {
+		row := modelRow{UsageByModelRow: m}
+		if snap != nil {
+			if sm := snap.Models[m.ModelID]; sm != nil {
+				row.ModelName = sm.Name
+				if p := snap.Providers[sm.ProviderID]; p != nil {
+					row.ProviderID = p.ID
+					row.ProviderName = p.Name
+				}
+			}
+		}
+		if row.ModelName == "" {
+			row.ModelName = "#" + strconv.FormatInt(m.ModelID, 10)
+		}
+		modelsOut = append(modelsOut, row)
+		if row.ProviderID != 0 {
+			agg := provAgg[row.ProviderID]
+			if agg == nil {
+				agg = &providerRow{ID: row.ProviderID, Name: row.ProviderName}
+				provAgg[row.ProviderID] = agg
+			}
+			agg.Requests += m.Requests
+			agg.Errors += m.Errors
+			agg.InTokens += m.InputTokens
+			agg.OutTokens += m.OutputTokens
+			agg.Cost += m.Cost
+		}
+	}
+	byProvider := make([]providerRow, 0, len(provAgg))
+	for _, p := range provAgg {
+		byProvider = append(byProvider, *p)
+	}
+	sort.Slice(byProvider, func(i, j int) bool { return byProvider[i].Requests > byProvider[j].Requests })
+
+	type endpointRow struct {
+		store.UsageByEndpointRow
+		Name        string `json:"name"`
+		Enabled     bool   `json:"enabled"`
+		QuotaUsed   int64  `json:"quota_used"`
+		QuotaTokens int64  `json:"quota_tokens"`
+	}
+	endpointsOut := make([]endpointRow, 0, len(byEndpoint))
+	for _, e := range byEndpoint {
+		row := endpointRow{UsageByEndpointRow: e}
+		if snap != nil {
+			if ep := snap.Endpoints[e.EndpointID]; ep != nil {
+				row.Name = ep.Name
+				row.Enabled = ep.Enabled
+				row.QuotaUsed = ep.QuotaUsed.Load()
+				row.QuotaTokens = ep.QuotaTokens
+			}
+		}
+		if row.Name == "" {
+			row.Name = "#" + strconv.FormatInt(e.EndpointID, 10)
+		}
+		endpointsOut = append(endpointsOut, row)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"minutes":     rows,
+		"by_model":    modelsOut,
+		"by_provider": byProvider,
+		"by_endpoint": endpointsOut,
+	})
+}
+
+func (a *Admin) handleHealth(w http.ResponseWriter, r *http.Request) {
+	snap := a.Mgr.Load()
+	if snap == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ready": false})
+		return
+	}
+	nowMS := time.Now().UnixMilli()
+	type keyView struct {
+		ID               int64  `json:"id"`
+		ProviderID       int64  `json:"provider_id"`
+		ProviderName     string `json:"provider_name"`
+		Name             string `json:"name"`
+		Status           string `json:"status"`
+		CooldownRemainMS int64  `json:"cooldown_remain_ms"`
+		Calls            int64  `json:"calls"`
+		Errors           int64  `json:"errors"`
+		LastStatus       int64  `json:"last_status"`
+		LastErrMS        int64  `json:"last_err_ms"`
+	}
+	keys := make([]keyView, 0, len(snap.Keys))
+	for _, k := range snap.Keys {
+		calls, errs, lastStatus, lastErrMS := k.Health.CallStats()
+		name := k.Name
+		if name == "" {
+			name = "#" + strconv.FormatInt(k.ID, 10)
+		}
+		pname := ""
+		if p := snap.Providers[k.ProviderID]; p != nil {
+			pname = p.Name
+		}
+		keys = append(keys, keyView{ID: k.ID, ProviderID: k.ProviderID, ProviderName: pname,
+			Name: name, Status: k.Status,
+			CooldownRemainMS: k.Health.CooldownRemaining(nowMS),
+			Calls:            calls, Errors: errs, LastStatus: lastStatus, LastErrMS: lastErrMS})
+	}
+	// cooling keys first, then most errors
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].CooldownRemainMS > 0 != (keys[j].CooldownRemainMS > 0) {
+			return keys[i].CooldownRemainMS > 0
+		}
+		if keys[i].Errors != keys[j].Errors {
+			return keys[i].Errors > keys[j].Errors
+		}
+		return keys[i].Calls > keys[j].Calls
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ready":     true,
+		"providers": len(snap.Providers),
+		"models":    len(snap.Models),
+		"combos":    len(snap.Combos),
+		"endpoints": len(snap.Endpoints),
+		"keys":      keys,
+	})
+}
+
+func (a *Admin) handleRecent(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, a.Usage.Recent())
+}
