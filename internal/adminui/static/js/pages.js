@@ -45,7 +45,7 @@
             h("div", { class: "login-brand" },
               h("div", { class: "brand-logo" }, FG.icons.logo()),
               h("div", null,
-                h("h1", null, "fastgateway"),
+                h("h1", null, "Fast AI gateway"),
                 h("p", null, "Sign in to manage providers, routing and keys"))),
             h("form", { onsubmit: submit },
               FG.field("Password", h("div", { class: "input-group" }, pw, eyeBtn)),
@@ -93,7 +93,7 @@
         if (!minutes.length) {
           wrap.append(h("div", { class: "chart" },
             h("div", { class: "c-empty" },
-              FG.empty(null, "No traffic recorded yet", "Requests routed through fastgateway will appear here."))));
+              FG.empty(null, "No traffic recorded yet", "Requests routed through Fast AI gateway will appear here."))));
           return h("div", { class: "card" },
             h("div", { class: "card-title" },
               h("h3", null, "Traffic telemetry"),

@@ -30,7 +30,7 @@
       h("div", { class: "brand" },
         h("div", { class: "brand-logo" }, FG.icons.logo()),
         h("div", { class: "brand-meta" },
-          h("span", { class: "brand-name" }, "FASTGATEWAY"),
+          h("span", { class: "brand-name" }, "Fast AI gateway"),
           h("span", { class: "brand-tag" }, "CONTROL PLANE"))),
       h("div", { class: "nav-wrap" },
         h("div", { class: "nav-section" }, "// NAVIGATION"),
@@ -98,7 +98,7 @@
 
     if (pageName === "login") {
       currentContent = null;
-      document.title = "Sign in · fastgateway";
+      document.title = "Sign in · Fast AI gateway";
       document.getElementById("root").innerHTML = "";
       document.getElementById("root").append(FG.pages.login.render());
       return;
@@ -111,12 +111,12 @@
     document.querySelectorAll(".nav-item").forEach((el) =>
       el.classList.toggle("active", hash.startsWith(el.dataset.route)));
 
-    const title = page.title || "fastgateway";
+    const title = page.title || "Fast AI gateway";
     const h1 = document.querySelector(".topbar-title h1");
     const sub = document.querySelector(".topbar-sub");
     if (h1) h1.textContent = title;
     if (sub) sub.textContent = page.sub || "";
-    document.title = title + " · fastgateway";
+    document.title = title + " · Fast AI gateway";
 
     currentContent.innerHTML = "";
     page.render(currentContent, params);

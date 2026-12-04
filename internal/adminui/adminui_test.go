@@ -14,7 +14,7 @@ func TestHandlerServesStaticAssets(t *testing.T) {
 		wantCode    int
 		wantContain string
 	}{
-		{"/admin", http.StatusOK, "fastgateway"},
+		{"/admin", http.StatusOK, "<title>Fast AI gateway</title>"},
 		{"/admin/", http.StatusOK, "/admin/style.css"},
 		{"/admin/style.css", http.StatusOK, "--primary:"},
 		{"/admin/js/api.js", http.StatusOK, "FG.api"},
