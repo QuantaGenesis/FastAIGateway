@@ -187,18 +187,35 @@ FG.h = (tag, props, ...children) => {
   });
 
   /* ---------- copy ---------- */
+  const copyFeedback = new WeakMap();
   FG.copy = async (text, btn) => {
     try {
       await navigator.clipboard.writeText(text);
     } catch (_) {
-      const ta = document.createElement("textarea");
-      ta.value = text; document.body.append(ta); ta.select();
-      document.execCommand("copy"); ta.remove();
+      const ta = h("textarea", { readonly: true, style: { position: "fixed", opacity: "0" } });
+      const focused = document.activeElement;
+      try {
+        ta.value = text;
+        document.body.append(ta);
+        ta.select();
+        if (!document.execCommand("copy")) throw new Error();
+      } catch (_) {
+        FG.toast("Clipboard access failed. Allow copying in your browser and try again.", "error");
+        return;
+      } finally {
+        ta.remove();
+        focused?.focus({ preventScroll: true });
+      }
     }
     if (btn) {
-      const old = btn.innerHTML;
-      btn.innerHTML = ""; btn.append(FG.icons.check(), " Copied");
-      setTimeout(() => { btn.innerHTML = old; }, 1400);
+      const feedback = copyFeedback.get(btn) || { original: [...btn.childNodes] };
+      clearTimeout(feedback.timer);
+      btn.replaceChildren(FG.icons.check(), " Copied");
+      feedback.timer = setTimeout(() => {
+        btn.replaceChildren(...feedback.original);
+        copyFeedback.delete(btn);
+      }, 1400);
+      copyFeedback.set(btn, feedback);
     }
   };
 

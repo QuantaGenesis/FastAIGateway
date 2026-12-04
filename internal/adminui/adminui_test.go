@@ -19,6 +19,7 @@ func TestHandlerServesStaticAssets(t *testing.T) {
 		{"/admin/style.css", http.StatusOK, "--primary:"},
 		{"/admin/js/api.js", http.StatusOK, "FG.api"},
 		{"/admin/js/components.js", http.StatusOK, "FG.cooldownBadge"},
+		{"/admin/js/examples.js", http.StatusOK, "FG.requestExamples"},
 		{"/admin/js/pages.js", http.StatusOK, "FG.pages.combos"},
 		{"/admin/js/app.js", http.StatusOK, "FG.pages"},
 		{"/other", http.StatusNotFound, ""},

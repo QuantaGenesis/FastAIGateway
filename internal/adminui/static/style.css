@@ -588,12 +588,24 @@ code, .mono { font-family: var(--mono); font-size: 12px; }
 .combo-steps { display: flex; gap: 7px; flex-wrap: wrap; align-items: center; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
 .combo-step-arrow { color: var(--faint); font-family: var(--mono); font-size: 12px; }
 
-/* ---------- flow banner ---------- */
-.flow-banner {
-  display: flex; align-items: center; justify-content: space-between;
-  gap: 12px; flex-wrap: wrap; padding: 12px 16px; margin-bottom: 16px;
+/* ---------- request examples ---------- */
+.request-examples { margin-bottom: 16px; }
+.example-base { color: var(--muted); overflow-wrap: anywhere; }
+.example-auth, .example-bar, .example-languages {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
 }
-.flow-chain { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.example-auth { margin: 10px 0; }
+.example-auth [hidden] { display: none; }
+.example-key-form { max-width: 460px; margin-bottom: 12px; }
+.example-bar {
+  justify-content: space-between; padding: 8px 10px;
+  border: 1px solid var(--border); background: var(--surface-2);
+}
+.example-languages [aria-pressed="true"] { color: var(--text); background: var(--surface-3); border-color: var(--border-strong); }
+.example-code {
+  margin: 0; max-height: 20rem; overflow: auto; padding: 14px;
+  line-height: 1.55; background: var(--surface); border: 1px solid var(--border); border-top: 0;
+}
 
 /* ---------- misc ---------- */
 .divider { height: 1px; background: var(--border); margin: 16px 0; }

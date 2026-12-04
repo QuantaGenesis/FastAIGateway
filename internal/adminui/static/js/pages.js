@@ -1476,25 +1476,8 @@
       const panel = h("div", { class: "table-panel" });
       let combos = [];
 
-      const endpointUrl = location.origin + "/v1/chat/completions";
-      const copyUrlBtn = h("button", {
-        class: "btn ghost sm", type: "button",
-        onclick: () => FG.copy(endpointUrl, copyUrlBtn),
-      }, FG.icons.copy(), " Copy URL");
-
-      const flowHint = h("div", { class: "card flow-banner" },
-        h("div", { class: "flow-chain" },
-          h("span", { class: "chip" }, "your app"),
-          h("span", { class: "faint" }, "→"),
-          h("span", { class: "chip accent" }, FG.icons.keys(), " API key"),
-          h("span", { class: "faint" }, "→"),
-          h("span", { class: "chip" }, "fastgateway"),
-          h("span", { class: "faint" }, "→"),
-          h("span", { class: "chip" }, "providers")),
-        h("div", { style: { display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" } },
-          h("span", { class: "small muted" }, "Endpoint:"),
-          h("code", { class: "chip" }, endpointUrl),
-          copyUrlBtn));
+      const examples = FG.requestExamples();
+      let loadVersion = 0;
 
       const keyModal = (existing) => {
         const isEdit = !!existing;
@@ -1533,6 +1516,7 @@
             } else {
               const r = await api.post("/endpoint-keys", payload);
               modal.close();
+              examples.useCreated(r.endpoint.id, r.key);
               secretModal(r.key, r.endpoint.name);
             }
             load();
@@ -1560,17 +1544,19 @@
       };
 
       const load = async () => {
+        const version = ++loadVersion;
         const [keys, fetchedCombos, stats] = await Promise.all([
           api.get("/endpoint-keys"),
           api.get("/combos"),
           api.get("/stats?range=24h").catch(() => null),
         ]);
+        if (gen !== FG.renderGen || version !== loadVersion) return;
         combos = fetchedCombos || [];
+        examples.update(keys || []);
         const usage = {};
         for (const u of (stats && stats.by_endpoint) || []) {
           usage[u.endpoint_id] = u;
         }
-        if (gen !== FG.renderGen) return;
         panel.innerHTML = "";
         if (!(keys || []).length) {
           panel.append(FG.empty("🔑", "No API keys", "Create a key and point your apps at the gateway's /v1 endpoints.",
@@ -1632,7 +1618,7 @@
         h("div", { class: "page-head" },
           h("div", null, h("h1", null, "API Keys"), h("p", null, FG.pages.keys.sub)),
           h("div", { class: "page-actions" }, h("button", { class: "btn primary", type: "button", onclick: () => keyModal(null) }, FG.icons.plus(), " Create API key"))),
-        flowHint,
+        examples.element,
         panel);
       await load();
       if (gen !== FG.renderGen) return;

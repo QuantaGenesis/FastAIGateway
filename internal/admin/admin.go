@@ -144,6 +144,8 @@ func (a *Admin) Register(mux *http.ServeMux) {
 	auth("DELETE /admin/api/combos/{id}", a.handleDeleteCombo)
 	auth("POST /admin/api/combos/{id}/test", a.handleTestCombo)
 	auth("GET /admin/api/endpoint-keys", a.handleListEndpoints)
+	auth("GET /admin/api/endpoint-keys/{id}/example-models", a.handleExampleModels)
+	auth("POST /admin/api/endpoint-keys/{id}/verify", a.handleVerifyEndpoint)
 	auth("POST /admin/api/endpoint-keys", a.handleCreateEndpoint)
 	auth("PUT /admin/api/endpoint-keys/{id}", a.handleUpdateEndpoint)
 	auth("DELETE /admin/api/endpoint-keys/{id}", a.handleDeleteEndpoint)
@@ -1025,6 +1027,71 @@ func (a *Admin) handleListEndpoints(w http.ResponseWriter, r *http.Request) {
 		out = append(out, v)
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+func (a *Admin) handleVerifyEndpoint(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Key string `json:"key"`
+	}
+	if !jsonBody(w, r, &body) {
+		return
+	}
+	id, ok := pathID(r, "id")
+	ep := a.Mgr.Load().KeyHash[crypto.HashKey(body.Key)]
+	writeJSON(w, http.StatusOK, map[string]bool{"matches": ok && ep != nil && ep.Enabled && ep.ID == id})
+}
+
+func (a *Admin) handleExampleModels(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r, "id")
+	snap := a.Mgr.Load()
+	ep := snap.Endpoints[id]
+	if !ok || ep == nil || !ep.Enabled {
+		errJSON(w, store.ErrNotFound)
+		return
+	}
+	writeJSON(w, http.StatusOK, exampleModelNames(snap, ep))
+}
+
+func exampleModelNames(snap *state.Snapshot, ep *state.Endpoint) []string {
+	names := map[string]bool{}
+	addCombo := func(c *state.Combo) {
+		if !strings.Contains(c.Serves, "*") {
+			names[c.Serves] = true
+			return
+		}
+		matched := false
+		for _, step := range c.Steps {
+			if c.Matches(step.Model.Name) {
+				names[step.Model.Name] = true
+				matched = true
+			}
+		}
+		if !matched {
+			// A wildcard is a route pattern. Give callers a concrete alias.
+			names[strings.ReplaceAll(c.Serves, "*", "example")] = true
+		}
+	}
+	if len(ep.AllowedModels) != 0 {
+		for name := range ep.AllowedModels {
+			if snap.ResolveCombo(ep.DefaultComboID, name) != nil {
+				names[name] = true
+			}
+		}
+	} else if pinned := snap.Combos[ep.DefaultComboID]; pinned != nil {
+		addCombo(pinned)
+	} else {
+		for _, c := range snap.Combos {
+			addCombo(c)
+		}
+	}
+	out := make([]string, 0, len(names))
+	for name := range names {
+		if name != "" {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func (a *Admin) handleCreateEndpoint(w http.ResponseWriter, r *http.Request) {

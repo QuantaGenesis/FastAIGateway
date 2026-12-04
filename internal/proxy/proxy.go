@@ -186,7 +186,7 @@ func (g *Gateway) handleChat(clientProto string) http.HandlerFunc {
 		}
 
 		// 6. combo resolution
-		combo := g.resolveCombo(ri)
+		combo := ri.snap.ResolveCombo(ep.DefaultComboID, modelName)
 		if combo == nil {
 			writeErr(w, clientProto, http.StatusNotFound, "no combo serves model "+modelName)
 			return
@@ -305,26 +305,6 @@ func (g *Gateway) prepareCandidates(ri *reqInfo, rc *route.ReqCtx) string {
 		rc.Eligible = func(s *state.Step) bool { return s.Provider.Protocol == ri.clientProto }
 	}
 	return ""
-}
-
-// resolveCombo maps the requested model name to a combo: the endpoint's
-// pinned combo first, then an exact serves match (one map lookup), then the
-// longest '*' glob pattern that matches.
-func (g *Gateway) resolveCombo(ri *reqInfo) *state.Combo {
-	if ri.ep.DefaultComboID != 0 {
-		if c := ri.snap.Combos[ri.ep.DefaultComboID]; c != nil {
-			return c
-		}
-	}
-	if cs := ri.snap.CombosByServes[ri.modelName]; len(cs) > 0 {
-		return cs[0] // deterministic: snapshot order (by id)
-	}
-	for _, c := range ri.snap.ComboPatterns { // sorted longest-pattern-first
-		if c.Matches(ri.modelName) {
-			return c
-		}
-	}
-	return nil
 }
 
 // pushUsage queues usage + health records for the aggregator. inTok/outTok

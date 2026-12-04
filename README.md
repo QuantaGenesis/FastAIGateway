@@ -93,8 +93,10 @@ On first boot the admin password is generated and printed once. Then:
    pattern), then add steps — provider → model → keys (all or a subset) —
    and a strategy. Test the plan.
    Combo timeout covers the full upstream operation, including retries and streaming.
-5. Create an endpoint key (shown once) and point clients at
-   `http://localhost:8080/v1/chat/completions` with it.
+5. Open **API Keys**, create a key, and save it. Under **Request examples**,
+   choose the key, model, API format, and language, then click **Copy code**.
+   The examples use the gateway address in your browser. For an existing key,
+   set `FASTGATEWAY_API_KEY` in your environment or choose **Enter saved key**.
 
 Databases from fastgateway v1 are migrated automatically on boot: models
 become per-provider catalog entries (upstream names kept), combinations and

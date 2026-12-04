@@ -288,6 +288,24 @@ type Snapshot struct {
 	ComboServes    []string            // distinct exact serves of enabled combos, sorted
 }
 
+// ResolveCombo applies the endpoint pin, then exact names and wildcard routes.
+func (s *Snapshot) ResolveCombo(defaultComboID int64, model string) *Combo {
+	if defaultComboID != 0 {
+		if c := s.Combos[defaultComboID]; c != nil {
+			return c
+		}
+	}
+	if cs := s.CombosByServes[model]; len(cs) > 0 {
+		return cs[0] // deterministic: snapshot order (by id)
+	}
+	for _, c := range s.ComboPatterns { // sorted longest-pattern-first
+		if c.Matches(model) {
+			return c
+		}
+	}
+	return nil
+}
+
 // ---- manager ----
 
 type clientEntry struct {
