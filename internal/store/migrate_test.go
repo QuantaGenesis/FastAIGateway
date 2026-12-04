@@ -23,7 +23,11 @@ func TestV2ConfigDefaultsAndReopen(t *testing.T) {
 	if err = s.CreateCombo(&c); err != nil {
 		t.Fatal(err)
 	}
-	for _, q := range []string{"ALTER TABLE providers DROP COLUMN max_inflight", "ALTER TABLE combo_steps DROP COLUMN key_policy", "ALTER TABLE combo_steps DROP COLUMN tier"} {
+	legacy := EndpointKey{Name: "legacy", KeyPrefix: "old", KeyHash: "fixture-hash", Enabled: true}
+	if err = s.CreateEndpointKey(&legacy); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{"ALTER TABLE endpoint_keys DROP COLUMN key_encrypted", "ALTER TABLE providers DROP COLUMN max_inflight", "ALTER TABLE combo_steps DROP COLUMN key_policy", "ALTER TABLE combo_steps DROP COLUMN tier"} {
 		if _, err = s.db.Exec(q); err != nil {
 			t.Fatal(err)
 		}
@@ -34,6 +38,10 @@ func TestV2ConfigDefaultsAndReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
+	keys, err := s.ListEndpointKeys()
+	if err != nil || len(keys) != 1 || keys[0].ID != legacy.ID || keys[0].KeyHash != legacy.KeyHash || keys[0].CanCopy {
+		t.Fatal("migration did not preserve the hash-only key", err)
+	}
 	ps, err := s.ListProviders()
 	if err != nil || len(ps) != 1 || ps[0].MaxInflight != 0 {
 		t.Fatalf("providers %+v %v", ps, err)

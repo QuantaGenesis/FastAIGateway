@@ -66,8 +66,8 @@
     ].join("\n");
   }
 
-  FG.requestExamples = () => {
-    const secrets = new Map();
+  FG.requestExamples = (revealKey, saveOriginal) => {
+    let activeKeys = new Map();
     let preferredKey = "";
     let modelRequest = 0;
     let language = "curl";
@@ -87,51 +87,21 @@
     const code = h("code");
     const preview = h("pre", { class: "example-code", tabindex: "0", "aria-label": "Code preview" }, code);
     const copy = h("button", { class: "btn primary sm", type: "button", disabled: true, onclick: () => {
-      if (models.value && keys.value) FG.copy(snippet(language, protocol.value, models.value, secrets.get(keys.value)), copy);
+      const key = activeKeys.get(keys.value);
+      const model = models.value;
+      if (!model || !key) return;
+      const format = protocol.value;
+      const lang = language;
+      const source = key.can_copy
+        ? async () => snippet(lang, format, model, await revealKey(key.id))
+        : snippet(lang, format, model, null);
+      FG.copy(source, copy);
     } }, FG.icons.copy(), " Copy code");
     const copyBase = h("button", { class: "btn ghost sm", type: "button", onclick: () => FG.copy(baseURL, copyBase) },
       FG.icons.copy(), " Copy base URL");
     const note = h("span", { class: "small muted" });
-    const saved = h("input", { class: "input mono", type: "password", autocomplete: "off",
-      "aria-label": "Saved API key", placeholder: "Paste the full API key" });
-    const error = FG.formError();
-    error.setAttribute("role", "alert");
-    const verify = h("button", { class: "btn sm", type: "submit" }, "Use key");
-    const paste = h("button", { class: "btn ghost sm", type: "button", onclick: () => {
-      form.classList.toggle("hidden");
-      if (form.classList.contains("hidden")) resetInput();
-      else saved.focus();
-    } }, "Enter saved key");
-
-    let verification = 0;
-    function resetInput() {
-      verification++;
-      saved.value = "";
-      verify.disabled = false;
-      form.classList.add("hidden");
-      error.hide();
-    }
-    const form = h("form", { class: "example-key-form hidden", onsubmit: async (event) => {
-      event.preventDefault();
-      const id = keys.value;
-      const raw = saved.value.trim();
-      if (!raw) { error.show("Paste the saved key first."); return; }
-      const version = ++verification;
-      verify.disabled = true;
-      error.hide();
-      try {
-        const result = await FG.api.post("/endpoint-keys/" + id + "/verify", { key: raw });
-        if (version !== verification) return;
-        if (!result.matches) { error.show("This value does not match the selected API key."); return; }
-        secrets.set(id, raw);
-        resetInput();
-        renderCode();
-      } catch (ex) {
-        if (version === verification) error.show(ex.message);
-      } finally {
-        if (version === verification) verify.disabled = false;
-      }
-    } }, h("div", { class: "form-row" }, saved, verify), error);
+    const paste = h("button", { class: "btn ghost sm", type: "button",
+      onclick: () => saveOriginal(activeKeys.get(keys.value)) }, "Save original key");
 
     const languages = [["curl", "cURL"], ["python", "Python 3"], ["node", "Node.js 18+"]];
     const buttons = languages.map(([value, label]) => h("button", {
@@ -139,11 +109,11 @@
     }, label));
     function renderCode() {
       const id = keys.value;
-      const hasSecret = secrets.has(id);
+      const hasSecret = activeKeys.get(id)?.can_copy;
       paste.hidden = !id || hasSecret;
       note.textContent = !id ? "" : hasSecret
         ? "Copy code includes the full key. The preview masks it."
-        : "Set FASTGATEWAY_API_KEY in your environment or enter the saved key to include it in the copy.";
+        : "Set FASTGATEWAY_API_KEY in your environment or save the original key to include it in the copy.";
       buttons.forEach((btn, i) => btn.setAttribute("aria-pressed", String(language === languages[i][0])));
       copy.disabled = !models.value || !id;
       code.textContent = copy.disabled ? models.options[0]?.textContent || "Loading models…"
@@ -153,7 +123,6 @@
       const request = ++modelRequest;
       const id = keys.value;
       const previous = models.value;
-      resetInput();
       models.replaceChildren(option("", id ? "Loading models…" : "Create or enable an API key to get started."));
       models.disabled = true;
       renderCode();
@@ -178,26 +147,24 @@
       h("div", { class: "card-title" }, h("h2", null, "Request examples"),
         h("div", { class: "side" }, h("code", { class: "example-base" }, baseURL), copyBase)),
       h("div", { class: "grid3" }, field("API key", keys), field("Model", models), field("API format", protocol)),
-      h("div", { class: "example-auth" }, note, paste), form,
+      h("div", { class: "example-auth" }, note, paste),
       h("div", { class: "example-bar" },
         h("div", { class: "example-languages", role: "group", "aria-label": "Example language" }, buttons), copy),
       preview);
     renderCode();
     return {
       element,
-      useCreated(id, raw) {
+      useCreated(id) {
         preferredKey = String(id);
-        secrets.set(preferredKey, raw);
       },
       update(list) {
         const active = list.filter((k) => k.enabled);
-        const ids = new Set(active.map((k) => String(k.id)));
-        for (const id of secrets.keys()) if (!ids.has(id)) secrets.delete(id);
+        activeKeys = new Map(active.map((k) => [String(k.id), k]));
         const selected = preferredKey || keys.value;
         preferredKey = "";
         keys.replaceChildren(...active.map((k) => option(k.id, k.name + " · " + k.key_prefix + "…")));
         if (!active.length) keys.append(option("", "No active API keys"));
-        if (ids.has(selected)) keys.value = selected;
+        if (activeKeys.has(selected)) keys.value = selected;
         keys.disabled = !active.length;
         return loadModels();
       },

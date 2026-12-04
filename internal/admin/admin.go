@@ -146,6 +146,8 @@ func (a *Admin) Register(mux *http.ServeMux) {
 	auth("GET /admin/api/endpoint-keys", a.handleListEndpoints)
 	auth("GET /admin/api/endpoint-keys/{id}/example-models", a.handleExampleModels)
 	auth("POST /admin/api/endpoint-keys/{id}/verify", a.handleVerifyEndpoint)
+	auth("POST /admin/api/endpoint-keys/{id}/reveal", a.handleRevealEndpoint)
+	auth("PUT /admin/api/endpoint-keys/{id}/secret", a.handleSaveEndpointSecret)
 	auth("POST /admin/api/endpoint-keys", a.handleCreateEndpoint)
 	auth("PUT /admin/api/endpoint-keys/{id}", a.handleUpdateEndpoint)
 	auth("DELETE /admin/api/endpoint-keys/{id}", a.handleDeleteEndpoint)
@@ -1041,6 +1043,59 @@ func (a *Admin) handleVerifyEndpoint(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"matches": ok && ep != nil && ep.Enabled && ep.ID == id})
 }
 
+func (a *Admin) handleRevealEndpoint(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	id, ok := pathID(r, "id")
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid key ID"})
+		return
+	}
+	encrypted, hash, err := a.St.EndpointSecret(id)
+	if err != nil {
+		errJSON(w, err)
+		return
+	}
+	if encrypted == nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "Enter the original key once to enable copying."})
+		return
+	}
+	raw, err := a.Cipher.Decrypt(encrypted)
+	if err != nil || crypto.HashKey(string(raw)) != hash {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Could not decrypt the saved API key. Check the gateway master key."})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"key": string(raw)})
+}
+
+func (a *Admin) handleSaveEndpointSecret(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r, "id")
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid key ID"})
+		return
+	}
+	var body struct {
+		Key string `json:"key"`
+	}
+	if !jsonBody(w, r, &body) {
+		return
+	}
+	encrypted, err := a.Cipher.Encrypt([]byte(body.Key))
+	if err != nil {
+		errJSON(w, err)
+		return
+	}
+	match, err := a.St.SaveEndpointSecret(id, crypto.HashKey(body.Key), encrypted)
+	if err != nil {
+		errJSON(w, err)
+		return
+	}
+	if !match {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "The value does not match the selected API key."})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
 func (a *Admin) handleExampleModels(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r, "id")
 	snap := a.Mgr.Load()
@@ -1111,6 +1166,11 @@ func (a *Admin) handleCreateEndpoint(w http.ResponseWriter, r *http.Request) {
 	e.KeyHash = crypto.HashKey(raw)
 	e.KeyPrefix = raw[:8]
 	e.Enabled = true
+	e.KeyEncrypted, err = a.Cipher.Encrypt([]byte(raw))
+	if err != nil {
+		errJSON(w, err)
+		return
+	}
 	if err := a.St.CreateEndpointKey(&e); err != nil {
 		errJSON(w, err)
 		return
@@ -1119,6 +1179,7 @@ func (a *Admin) handleCreateEndpoint(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, err)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "key": raw, "endpoint": e})
 }
 

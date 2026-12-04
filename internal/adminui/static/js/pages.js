@@ -1476,7 +1476,35 @@
       const panel = h("div", { class: "table-panel" });
       let combos = [];
 
-      const examples = FG.requestExamples();
+      const revealKey = async (id) => (await api.post("/endpoint-keys/" + id + "/reveal")).key;
+      const saveOriginal = (key) => {
+        const input = h("input", { class: "input mono", type: "password", autocomplete: "off", required: true,
+          "aria-label": "Original API key", placeholder: key.key_prefix + "…" });
+        const error = FG.formError();
+        const save = h("button", { class: "btn primary", type: "submit", form: "save-original-key" }, "Save key");
+        const form = h("form", { id: "save-original-key", onsubmit: async (event) => {
+          event.preventDefault();
+          if (save.disabled) return;
+          save.disabled = true;
+          error.hide();
+          try {
+            await api.put("/endpoint-keys/" + key.id + "/secret", { key: input.value.trim() });
+          } catch (ex) {
+            error.show(ex.message);
+            save.disabled = false;
+            return;
+          }
+          modal.close();
+          FG.toast("Key saved for copying", "success");
+          load();
+        } }, FG.field("Original API key", input,
+          "This key was created before encrypted copies were stored. Paste it once from an app that uses it."), error);
+        const modal = FG.modal("Save original key — " + key.name, form, [
+          h("button", { class: "btn ghost", type: "button", onclick: () => modal.close() }, "Cancel"), save,
+        ]);
+        input.focus();
+      };
+      const examples = FG.requestExamples(revealKey, saveOriginal);
       let loadVersion = 0;
 
       const keyModal = (existing) => {
@@ -1516,7 +1544,7 @@
             } else {
               const r = await api.post("/endpoint-keys", payload);
               modal.close();
-              examples.useCreated(r.endpoint.id, r.key);
+              examples.useCreated(r.endpoint.id);
               secretModal(r.key, r.endpoint.name);
             }
             load();
@@ -1538,7 +1566,7 @@
         const copyBtn = h("button", { class: "btn primary", type: "button", onclick: () => FG.copy(key, copyBtn) }, FG.icons.copy(), " Copy");
         const modal = FG.modal("API key created",
           h("div", { class: "secret-box" },
-            h("div", { class: "warn" }, FG.icons.lock(), ` Copy and store "${name}" now — it won't be shown again.`),
+            h("p", { class: "small muted" }, `You can copy "${name}" again from the API Keys table.`),
             h("div", { class: "secret-row" }, input, copyBtn)),
           [h("button", { class: "btn", type: "button", onclick: () => modal.close() }, "Done")]);
       };
@@ -1568,6 +1596,9 @@
           h("tr", null, h("th", null, "Name"), h("th", null, "Key"), h("th", null, "Routing"),
             h("th", null, "Limits"), h("th", { class: "num" }, "24h usage"), h("th", { class: "num" }, "Quota"), h("th", null, "Status"), h("th", { style: { textAlign: "right" } }, "Actions")),
           ...keys.map((k) => {
+            const keyAction = h("button", { class: "btn ghost sm", type: "button",
+              onclick: () => k.can_copy ? FG.copy(() => revealKey(k.id), keyAction) : saveOriginal(k),
+            }, k.can_copy ? FG.icons.copy() : null, k.can_copy ? " Copy key" : "Save original key");
             const toggleBtn = h("button", {
               class: "btn ghost sm", type: "button", onclick: async () => {
                 toggleBtn.disabled = true;
@@ -1583,7 +1614,7 @@
             }, k.enabled ? "Disable" : "Enable");
             return h("tr", null,
               h("td", { style: { fontWeight: "600" } }, k.name),
-              h("td", null, h("span", { class: "chip", title: "Full key only available at creation" }, FG.icons.lock(), " ", k.key_prefix + "…")),
+              h("td", null, h("span", { class: "chip" }, FG.icons.lock(), " ", k.key_prefix + "…"), " ", keyAction),
               h("td", null, k.default_combo_id
                 ? FG.badge("→ " + (comboName(k.default_combo_id) || "#" + k.default_combo_id), "info")
                 : FG.badge("auto", "", false),

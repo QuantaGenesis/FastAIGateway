@@ -59,7 +59,7 @@ API keys, and a strategy. The original v2 design is in [DESIGN.md](DESIGN.md).
   with single/bulk key import, live cooldown timers, model catalog with
   fetch + prices), Combos (builder with strategy cards, step rows for
   provider/model/key multi-select, ordering, dry-run test), API Keys
-  (create-once secret modal, limits, quota bars).
+  (copy key, request examples, limits, quota bars).
 
 ## Quick start
 
@@ -95,8 +95,11 @@ On first boot the admin password is generated and printed once. Then:
    Combo timeout covers the full upstream operation, including retries and streaming.
 5. Open **API Keys**, create a key, and save it. Under **Request examples**,
    choose the key, model, API format, and language, then click **Copy code**.
-   The examples use the gateway address in your browser. For an existing key,
-   set `FASTGATEWAY_API_KEY` in your environment or choose **Enter saved key**.
+   The examples use the gateway address in your browser. To copy the key itself
+   later, click **Copy key** in its table row. Fastgateway encrypts new keys
+   using the gateway master key. For keys created before this upgrade, choose
+   **Save original key** and enter the original value once. If that value is
+   lost, its stored hash cannot recover it.
 
 Databases from fastgateway v1 are migrated automatically on boot: models
 become per-provider catalog entries (upstream names kept), combinations and

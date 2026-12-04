@@ -105,7 +105,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   await page.screenshot({ path: "/tmp/uitest/08-combo-builder.png" });
   await page.click(".modal-head .x-btn");
 
-  // 8. API keys page → table + create modal + shown-once secret
+  // 8. API keys page → table + create modal + copy after reload
   await page.goto(BASE + "/admin#/keys", { waitUntil: "domcontentloaded" });
   await page.waitForSelector(".table-panel table", { timeout: 5000 });
   check("api keys table renders", true);
@@ -121,12 +121,21 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   });
   await page.waitForSelector(".secret-box", { timeout: 5000 });
   const secret = await page.$eval(".secret-box .input", (el) => el.value);
-  check("shown-once secret modal", secret.startsWith("fg-") && secret.length > 40, secret.slice(0, 10) + "…");
-  await page.screenshot({ path: "/tmp/uitest/10-secret.png" });
+  check("created key shown in modal", secret.startsWith("fg-") && secret.length > 40);
   await page.click(".modal-foot .btn");
   await sleep(300);
   const keyNames = await page.$$eval(".table-panel td", (tds) => tds.map((t) => t.textContent));
   check("new key listed", keyNames.some((t) => t.includes("e2e-test-key")));
+
+  await page.reload({ waitUntil: "networkidle0" });
+  await page.waitForSelector(".table-panel table");
+  await browser.defaultBrowserContext().overridePermissions(BASE, ["clipboard-read", "clipboard-write"]);
+  await page.evaluate((prefix) => {
+    const row = [...document.querySelectorAll(".table-panel tr")].find((r) => r.textContent.includes(prefix));
+    [...row.querySelectorAll("button")].find((b) => b.textContent.trim() === "Copy key").click();
+  }, secret.slice(0, 8));
+  await page.waitForFunction(() => [...document.querySelectorAll(".table-panel button")].some((b) => b.textContent.trim() === "Copied"));
+  check("copy returns the full original key after reload", await page.evaluate(() => navigator.clipboard.readText()) === secret);
 
   // 9. auth guard: log out server-side, reload → boot must land on login
   await page.evaluate(() => fetch("/admin/api/logout", { method: "POST" }));

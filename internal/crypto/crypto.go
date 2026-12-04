@@ -1,4 +1,4 @@
-// Package crypto handles master-key loading, AES-GCM encryption of upstream
+// Package crypto handles master-key loading, AES-GCM encryption of API
 // keys at rest, endpoint key generation, and hashing.
 package crypto
 

@@ -110,7 +110,12 @@ func (s *Store) migrate() error {
 	if err := s.migrateV1(); err != nil {
 		return err
 	}
-	for _, col := range []struct{ table, name, definition string }{{"providers", "max_inflight", "INTEGER NOT NULL DEFAULT 0"}, {"combo_steps", "key_policy", "TEXT NOT NULL DEFAULT 'weighted'"}, {"combo_steps", "tier", "INTEGER NOT NULL DEFAULT 0"}} {
+	for _, col := range []struct{ table, name, definition string }{
+		{"providers", "max_inflight", "INTEGER NOT NULL DEFAULT 0"},
+		{"combo_steps", "key_policy", "TEXT NOT NULL DEFAULT 'weighted'"},
+		{"combo_steps", "tier", "INTEGER NOT NULL DEFAULT 0"},
+		{"endpoint_keys", "key_encrypted", "BLOB"},
+	} {
 		has, err := s.tableHasColumn(col.table, col.name)
 		if err != nil {
 			return err
@@ -444,7 +449,9 @@ type EndpointKey struct {
 	ID             int64    `json:"id"`
 	Name           string   `json:"name"`
 	KeyHash        string   `json:"-"`
+	KeyEncrypted   []byte   `json:"-"` // Set on creation. ListEndpointKeys reads only CanCopy.
 	KeyPrefix      string   `json:"key_prefix"`
+	CanCopy        bool     `json:"can_copy"`
 	RPMLimit       int      `json:"rpm_limit"`
 	TPMLimit       int      `json:"tpm_limit"`
 	QuotaTokens    int64    `json:"quota_tokens"`

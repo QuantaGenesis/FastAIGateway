@@ -460,7 +460,7 @@ func (s *Store) DeleteCombo(id int64) error {
 // ---- endpoint keys ----
 
 func (s *Store) ListEndpointKeys() ([]EndpointKey, error) {
-	rows, err := s.db.Query(`SELECT id,name,key_hash,key_prefix,rpm_limit,tpm_limit,quota_tokens,allowed_models,default_combo_id,enabled,created_at FROM endpoint_keys ORDER BY id`)
+	rows, err := s.db.Query(`SELECT id,name,key_hash,key_prefix,key_encrypted IS NOT NULL,rpm_limit,tpm_limit,quota_tokens,allowed_models,default_combo_id,enabled,created_at FROM endpoint_keys ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -469,7 +469,7 @@ func (s *Store) ListEndpointKeys() ([]EndpointKey, error) {
 	for rows.Next() {
 		var e EndpointKey
 		var allowed string
-		if err := rows.Scan(&e.ID, &e.Name, &e.KeyHash, &e.KeyPrefix, &e.RPMLimit, &e.TPMLimit, &e.QuotaTokens, &allowed, &e.DefaultComboID, &e.Enabled, &e.CreatedAt); err != nil {
+		if err := rows.Scan(&e.ID, &e.Name, &e.KeyHash, &e.KeyPrefix, &e.CanCopy, &e.RPMLimit, &e.TPMLimit, &e.QuotaTokens, &allowed, &e.DefaultComboID, &e.Enabled, &e.CreatedAt); err != nil {
 			return nil, err
 		}
 		e.AllowedModels = decodeList(allowed)
@@ -486,14 +486,34 @@ func (s *Store) CreateEndpointKey(e *EndpointKey) error {
 			return err
 		}
 		created := now()
-		_, err := tx.Exec(`INSERT INTO endpoint_keys(id,name,key_hash,key_prefix,rpm_limit,tpm_limit,quota_tokens,allowed_models,default_combo_id,enabled,created_at)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?)`, id, e.Name, e.KeyHash, e.KeyPrefix, e.RPMLimit, e.TPMLimit, e.QuotaTokens, string(allowed), e.DefaultComboID, e.Enabled, created)
+		_, err := tx.Exec(`INSERT INTO endpoint_keys(id,name,key_hash,key_prefix,key_encrypted,rpm_limit,tpm_limit,quota_tokens,allowed_models,default_combo_id,enabled,created_at)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, id, e.Name, e.KeyHash, e.KeyPrefix, e.KeyEncrypted, e.RPMLimit, e.TPMLimit, e.QuotaTokens, string(allowed), e.DefaultComboID, e.Enabled, created)
 		if err == nil {
 			e.ID = id
 			e.CreatedAt = created
+			e.CanCopy = e.KeyEncrypted != nil
 		}
 		return err
 	})
+}
+
+// EndpointSecret reads only the requested key. A nil blob identifies a legacy hash-only row.
+func (s *Store) EndpointSecret(id int64) (encrypted []byte, hash string, err error) {
+	err = s.db.QueryRow(`SELECT key_encrypted,key_hash FROM endpoint_keys WHERE id=?`, id).Scan(&encrypted, &hash)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = ErrNotFound
+	}
+	return
+}
+
+// SaveEndpointSecret attaches the original key to a matching row, including on retries.
+func (s *Store) SaveEndpointSecret(id int64, hash string, encrypted []byte) (bool, error) {
+	res, err := s.db.Exec(`UPDATE endpoint_keys SET key_encrypted=COALESCE(key_encrypted,?) WHERE id=? AND key_hash=?`, encrypted, id, hash)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
 }
 
 func (s *Store) UpdateEndpointKey(e *EndpointKey) error {

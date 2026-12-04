@@ -188,10 +188,30 @@ FG.h = (tag, props, ...children) => {
 
   /* ---------- copy ---------- */
   const copyFeedback = new WeakMap();
-  FG.copy = async (text, btn) => {
+  let latestCopy = 0;
+  FG.copy = async (source, btn) => {
+    const attempt = ++latestCopy;
+    const deferred = typeof source === "function";
+    const value = deferred ? Promise.resolve().then(source) : source;
     try {
-      await navigator.clipboard.writeText(text);
+      if (deferred && navigator.clipboard?.write && window.ClipboardItem) {
+        // Safari requires initiating the clipboard write during the click.
+        const blob = value.then(text => new Blob([text], { type: "text/plain" }));
+        const write = async () => navigator.clipboard.write([new ClipboardItem({ "text/plain": blob })]);
+        await Promise.all([blob, write()]);
+      } else {
+        const text = deferred ? await value : value;
+        if (attempt !== latestCopy) return;
+        await navigator.clipboard.writeText(text);
+      }
     } catch (_) {
+      let text;
+      try { text = await value; }
+      catch (ex) {
+        if (attempt === latestCopy) FG.toast(ex.message, "error");
+        return;
+      }
+      if (attempt !== latestCopy || (deferred && btn && !btn.isConnected)) return;
       const ta = h("textarea", { readonly: true, style: { position: "fixed", opacity: "0" } });
       const focused = document.activeElement;
       try {
@@ -200,11 +220,20 @@ FG.h = (tag, props, ...children) => {
         ta.select();
         if (!document.execCommand("copy")) throw new Error();
       } catch (_) {
-        FG.toast("Clipboard access failed. Allow copying in your browser and try again.", "error");
+        if (deferred) {
+          const input = h("textarea", { class: "textarea mono", readonly: true, value: text, "aria-label": "Text to copy" });
+          const modal = FG.modal("Copy to clipboard", input, [
+            h("button", { class: "btn", type: "button", onclick: () => modal.close() }, "Done"),
+          ]);
+          input.focus();
+          input.select();
+        } else {
+          FG.toast("Clipboard access failed. Allow copying in your browser and try again.", "error");
+        }
         return;
       } finally {
         ta.remove();
-        focused?.focus({ preventScroll: true });
+        if (document.activeElement === document.body) focused?.focus({ preventScroll: true });
       }
     }
     if (btn) {
