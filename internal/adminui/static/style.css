@@ -364,6 +364,26 @@ code, .mono { font-family: var(--mono); font-size: 12px; }
   border-radius: var(--radius); overflow-x: auto;
 }
 
+/* ---------- bulk selection ---------- */
+.table .check-cell { width: 30px; padding: 9px 10px; text-align: center; white-space: nowrap; }
+.table .check-cell input { accent-color: var(--primary); cursor: pointer; width: 13px; height: 13px; }
+.bulk-bar {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  background: var(--surface-2); border: 1px solid var(--border-strong);
+  border-radius: var(--radius); padding: 8px 12px; margin-bottom: 12px;
+}
+.bulk-count {
+  font-family: var(--mono); font-size: 11px; font-weight: 700;
+  text-transform: uppercase; letter-spacing: .06em; color: var(--text);
+  white-space: nowrap;
+}
+.bulk-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.test-strip {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: 8px 12px; margin-bottom: 12px;
+}
+
 /* ---------- badges & chips (sharp industrial tags) ---------- */
 .badge {
   display: inline-flex; align-items: center; gap: 5px; padding: 2px 7px;

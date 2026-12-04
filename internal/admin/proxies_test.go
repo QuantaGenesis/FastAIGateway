@@ -250,6 +250,60 @@ func TestBulkCreateProxies(t *testing.T) {
 	doReq(t, mux, "POST", "/proxies/bulk", `{"urls":"x"}`, false, 401)
 }
 
+func TestBulkDeleteProxies(t *testing.T) {
+	_, st, mux := newTestAdmin(t)
+
+	// three proxies; the first is pinned on a provider pool
+	var ids []int64
+	for i, name := range []string{"p1", "p2", "p3"} {
+		rec := doReq(t, mux, "POST", "/proxies",
+			`{"name":"`+name+`","url":"http://10.0.0.`+strconv.Itoa(i+1)+`:8080"}`, true, 200)
+		var p store.Proxy
+		if json.Unmarshal(rec.Body.Bytes(), &p) != nil || p.ID == 0 {
+			t.Fatalf("create %s: %s", name, rec.Body.String())
+		}
+		ids = append(ids, p.ID)
+	}
+	doReq(t, mux, "POST", "/providers",
+		`{"name":"prov","base_url":"http://up.invalid","proxy_ids":[`+strconv.FormatInt(ids[0], 10)+`]}`, true, 200)
+
+	// bulk delete two known ids plus one unknown; the pinned proxy goes too
+	rec := doReq(t, mux, "POST", "/proxies/bulk-delete",
+		`{"ids":[`+strconv.FormatInt(ids[0], 10)+`,`+strconv.FormatInt(ids[2], 10)+`,999]}`, true, 200)
+	var res struct {
+		Deleted int64   `json:"deleted"`
+		Missing []int64 `json:"missing"`
+	}
+	if json.Unmarshal(rec.Body.Bytes(), &res) != nil || res.Deleted != 2 || len(res.Missing) != 1 || res.Missing[0] != 999 {
+		t.Fatalf("bulk delete response: %s", rec.Body.String())
+	}
+	rows, err := st.ListProxies()
+	if err != nil || len(rows) != 1 || rows[0].ID != ids[1] {
+		t.Fatalf("registry after bulk delete: %+v (%v)", rows, err)
+	}
+	provs, _ := st.ListProviders()
+	if len(provs) != 1 || len(provs[0].ProxyIDs) != 0 {
+		t.Fatalf("bulk delete must scrub provider pools: %+v", provs)
+	}
+
+	// duplicate ids in the request count once and delete exactly once
+	rec = doReq(t, mux, "POST", "/proxies/bulk-delete",
+		`{"ids":[`+strconv.FormatInt(ids[1], 10)+`,`+strconv.FormatInt(ids[1], 10)+`]}`, true, 200)
+	if json.Unmarshal(rec.Body.Bytes(), &res) != nil || res.Deleted != 1 {
+		t.Fatalf("duplicate ids must delete once: %s", rec.Body.String())
+	}
+	rows, _ = st.ListProxies()
+	if len(rows) != 0 {
+		t.Fatalf("registry must be empty: %+v", rows)
+	}
+
+	// guards: empty and missing ids are rejected; auth is required
+	doReq(t, mux, "POST", "/proxies/bulk-delete", `{}`, true, 400)
+	doReq(t, mux, "POST", "/proxies/bulk-delete", `{"ids":[]}`, true, 400)
+	doReq(t, mux, "POST", "/proxies/bulk-delete", `{"ids":"nope"}`, true, 400)
+	doReq(t, mux, "POST", "/proxies/bulk-delete", `{"ids":[1]}`, false, 401)
+}
+
 func TestProxyCheck(t *testing.T) {
 	_, _, mux := newTestAdmin(t)
 	// the "proxy" is a plain http server: Go's transport sends absolute-form

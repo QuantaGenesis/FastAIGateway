@@ -94,3 +94,38 @@ func TestEndpointSecretLifecycle(t *testing.T) {
 	request("POST", legacyPath+"/reveal", "", true, 404)
 	request("PUT", legacyPath+"/secret", `{"key":"fg-legacy-fixture"}`, true, 400)
 }
+
+func TestBulkDeleteEndpointKeys(t *testing.T) {
+	_, st, mux := newTestAdmin(t)
+
+	var ids []int64
+	for i := 0; i < 3; i++ {
+		rec := doReq(t, mux, "POST", "/endpoint-keys", `{"name":"k`+strconv.Itoa(i)+`"}`, true, 200)
+		var res struct {
+			Endpoint store.EndpointKey `json:"endpoint"`
+		}
+		if json.Unmarshal(rec.Body.Bytes(), &res) != nil || res.Endpoint.ID == 0 {
+			t.Fatalf("create: %s", rec.Body.String())
+		}
+		ids = append(ids, res.Endpoint.ID)
+	}
+
+	rec := doReq(t, mux, "POST", "/endpoint-keys/bulk-delete",
+		`{"ids":[`+strconv.FormatInt(ids[0], 10)+`,777,`+strconv.FormatInt(ids[2], 10)+`]}`, true, 200)
+	var res struct {
+		Deleted int64   `json:"deleted"`
+		Missing []int64 `json:"missing"`
+	}
+	if json.Unmarshal(rec.Body.Bytes(), &res) != nil || res.Deleted != 2 || len(res.Missing) != 1 || res.Missing[0] != 777 {
+		t.Fatalf("bulk delete response: %s", rec.Body.String())
+	}
+	rest, err := st.ListEndpointKeys()
+	if err != nil || len(rest) != 1 || rest[0].ID != ids[1] {
+		t.Fatalf("keys after bulk delete: %+v (%v)", rest, err)
+	}
+
+	// guards
+	doReq(t, mux, "POST", "/endpoint-keys/bulk-delete", `{}`, true, 400)
+	doReq(t, mux, "POST", "/endpoint-keys/bulk-delete", `{"ids":[]}`, true, 400)
+	doReq(t, mux, "POST", "/endpoint-keys/bulk-delete", `{"ids":[1]}`, false, 401)
+}

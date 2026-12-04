@@ -47,9 +47,13 @@ discovery) goes through the pool:
 
 Proxy credentials are sealed with the gateway master key and are never
 shown again after creation; edits can keep the stored URL. Use **Check** on
-a proxy to verify the tunnel with one request. If the proxy intercepts TLS
-and re-presents the target with its own certificate (the `curl -k` case),
-enable **Skip TLS verification** on that proxy only.
+a proxy to verify the tunnel with one request, or **Test all** to check every
+proxy with live per-row results and remove the failures in one click. Rows
+are multi-selectable for bulk checks and deletion, **Clear all** empties the
+registry, and the same multi-select delete is available for client API keys.
+If the proxy intercepts TLS and re-presents the target with its own
+certificate (the `curl -k` case), enable **Skip TLS verification** on that
+proxy only.
 
 ## Releases
 

@@ -292,6 +292,44 @@ func (s *Store) DeleteProxy(id int64) error {
 	return nil
 }
 
+// deleteByIDs removes many rows by id in one transaction, chunked to stay
+// under SQLite's bound-parameter limit. Returns the number of rows removed;
+// callers decide how to report ids that matched nothing.
+func (s *Store) deleteByIDs(table string, ids []int64) (int64, error) {
+	const chunk = 500
+	var total int64
+	err := s.tx(func(tx *sql.Tx) error {
+		for start := 0; start < len(ids); start += chunk {
+			end := min(start+chunk, len(ids))
+			part := ids[start:end]
+			q := `DELETE FROM ` + table + ` WHERE id IN (` +
+				strings.TrimSuffix(strings.Repeat("?,", len(part)), ",") + `)`
+			args := make([]any, len(part))
+			for i, id := range part {
+				args[i] = id
+			}
+			res, err := tx.Exec(q, args...)
+			if err != nil {
+				return err
+			}
+			n, _ := res.RowsAffected()
+			total += n
+		}
+		return nil
+	})
+	return total, err
+}
+
+// DeleteProxiesByIDs bulk-removes proxies. Provider pools still referencing
+// them are scrubbed by the admin layer; unknown ids at snapshot-build time
+// are ignored either way.
+func (s *Store) DeleteProxiesByIDs(ids []int64) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	return s.deleteByIDs("proxies", ids)
+}
+
 // ---- models (provider catalog) ----
 
 func (s *Store) ListModels() ([]Model, error) {
@@ -607,6 +645,15 @@ func (s *Store) DeleteEndpointKey(id int64) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+// DeleteEndpointKeysByIDs bulk-removes client keys; the routing snapshot is
+// rebuilt by the caller, which makes the keys unroutable immediately after.
+func (s *Store) DeleteEndpointKeysByIDs(ids []int64) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	return s.deleteByIDs("endpoint_keys", ids)
 }
 
 // ---- usage ----

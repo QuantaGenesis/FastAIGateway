@@ -144,6 +144,71 @@ FG.h = (tag, props, ...children) => {
     sticky: "Pin one step per session (X-Session-ID header) with a TTL. Best for prompt-cache affinity.",
   };
 
+  /* ---------- bulk selection bar (tables with checkboxes) ---------- */
+  // opts: { selected: () => count, total: () => count of selectable rows,
+  //         selectAll: () => void, clear: () => void,
+  //         actions: () => [{label, cls, icon, title, disabled, onclick}] }
+  // el.update() re-reads the callbacks, so pages call it after every
+  // selection or data change.
+  FG.selectionBar = (opts) => {
+    const el = h("div", { class: "bulk-bar hidden" });
+    el.update = () => {
+      const n = opts.selected();
+      if (!n) {
+        el.classList.add("hidden");
+        el.replaceChildren();
+        return;
+      }
+      el.classList.remove("hidden");
+      const total = opts.total();
+      const actions = (opts.actions ? opts.actions() : []).map((a) => h("button", {
+        class: "btn sm " + (a.cls || ""), type: "button",
+        disabled: a.disabled ? true : null,
+        title: a.title || "",
+        onclick: a.onclick,
+      }, a.icon ? a.icon() : null, a.icon ? " " + a.label : a.label));
+      el.replaceChildren(
+        h("span", { class: "bulk-count" }, n + " selected"),
+        h("div", { class: "bulk-actions" },
+          total > n
+            ? h("button", { class: "btn ghost sm", type: "button", onclick: opts.selectAll }, "Select all " + total)
+            : null,
+          h("button", { class: "btn ghost sm", type: "button", onclick: opts.clear }, "Clear"),
+          ...actions));
+    };
+    el.update();
+    return el;
+  };
+
+  /* ---------- table checkbox helpers ---------- */
+  // Row checkbox bound to a Set of ids; the header box gets checked /
+  // indeterminate states for the rows currently shown.
+  FG.rowCheck = (selected, id, onChange) => {
+    const box = h("input", { type: "checkbox", checked: selected.has(id) ? true : null });
+    box.addEventListener("change", () => {
+      if (box.checked) selected.add(id);
+      else selected.delete(id);
+      if (onChange) onChange();
+    });
+    return box;
+  };
+
+  FG.headCheck = (rows, selected, onToggle) => {
+    const box = h("input", { type: "checkbox" });
+    box.addEventListener("change", () => {
+      if (box.checked) rows.forEach((r) => selected.add(r.id));
+      else rows.forEach((r) => selected.delete(r.id));
+      onToggle();
+    });
+    box.sync = () => {
+      const n = rows.filter((r) => selected.has(r.id)).length;
+      box.checked = rows.length > 0 && n === rows.length;
+      box.indeterminate = n > 0 && n < rows.length;
+    };
+    box.sync();
+    return box;
+  };
+
   /* ---------- modal ---------- */
   FG.modal = (title, bodyEl, footEl, opts) => {
     const root = document.getElementById("modal-root");

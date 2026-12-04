@@ -225,9 +225,17 @@ only the username as the handshake userid.
 | `GET /admin/api/proxies` | list with health (calls, errors, cooldown) |
 | `POST /admin/api/proxies` | create `{name, url, enabled?}` |
 | `POST /admin/api/proxies/bulk` | import a pasted list `{urls, skip_tls_verify}` |
+| `POST /admin/api/proxies/bulk-delete` | delete `{ids}` in one transaction, scrub pools, one rebuild; unknown ids reported as `missing` |
 | `PUT /admin/api/proxies/{id}` | update; omitted `url` keeps the stored secret |
 | `DELETE /admin/api/proxies/{id}` | delete + scrub from all `providers.proxy_ids` |
 | `POST /admin/api/proxies/{id}/check` | connectivity test through the proxy |
+
+The UI builds bulk operations on these: **Test all** reuses the per-proxy
+check endpoint with a small client-side worker pool (live per-row verdicts,
+cancellable), the results strip offers one-click removal of the failed rows
+via `bulk-delete`, row checkboxes drive check/delete of arbitrary subsets,
+and **Clear all** bulk-deletes every id. Client API keys get the matching
+`POST /admin/api/endpoint-keys/bulk-delete` and a multi-select delete bar.
 
 - Provider create/update accepts `proxy_ids`; the provider detail page edits
   the pool. `handleCheckKey`, `handleFetchModels`, and the combo test inherit

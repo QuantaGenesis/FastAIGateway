@@ -1158,11 +1158,19 @@
   /* ================= EGRESS PROXIES ================= */
   FG.pages.proxies = {
     title: "Proxies",
-    sub: "Named HTTP/HTTPS/SOCKS5 egress proxies. Assign one or more to a provider and its upstream requests go through the pool, rotating round-robin.",
+    sub: "Named HTTP/HTTPS/SOCKS5 egress proxies. Assign one or more to a provider and its upstream requests go through the pool, rotating round-robin. Test every tunnel, purge the faulty ones, and delete in bulk.",
     async render(content) {
       const gen = FG.renderGen;
-      const panel = h("div", { class: "table-panel" });
+      let allProxies = [];
+      const selected = new Set();  // proxy ids checked in the table
+      const testResults = new Map(); // proxy id -> last tunnel-check verdict
+      let testRun = null;           // {cancelled, done, total} while a batch runs
+      let query = "";
+      let statusFilter = "all";     // all | active | cooling | disabled | unassigned
+      let sortMode = "added";      // added | name | errors | calls
       let loadVersion = 0;
+      let headBox = null;
+      const rowRefs = new Map();    // id -> {resEl, checkBtn, box} for live updates
 
       const proxyModal = (existing) => {
         const isEdit = !!existing;
@@ -1266,93 +1274,333 @@
         text.focus();
       };
 
+      /* ---- filtering & sorting ---- */
+      const statusOf = (px) => !px.enabled ? "disabled" : px.cooldown_remain_ms > 0 ? "cooling" : "active";
+
+      const shownRows = () => {
+        const q = query.trim().toLowerCase();
+        const rows = allProxies.filter((px) => {
+          if (statusFilter === "unassigned") {
+            if ((px.used_by || []).length) return false;
+          } else if (statusFilter !== "all" && statusOf(px) !== statusFilter) {
+            return false;
+          }
+          if (!q) return true;
+          return px.name.toLowerCase().includes(q)
+            || px.host.toLowerCase().includes(q)
+            || px.scheme.toLowerCase().includes(q)
+            || (px.used_by || []).some((n) => n.toLowerCase().includes(q));
+        });
+        switch (sortMode) {
+          case "name": return [...rows].sort((a, b) => a.name.localeCompare(b.name));
+          case "errors": return [...rows].sort((a, b) => (b.errors - a.errors) || (b.calls - a.calls) || (a.id - b.id));
+          case "calls": return [...rows].sort((a, b) => (b.calls - a.calls) || (a.id - b.id));
+          default: return [...rows].sort((a, b) => a.id - b.id);
+        }
+      };
+
+      /* ---- tunnel checks: one row, or a bounded-parallel batch ---- */
+      const resultBadge = (r) => {
+        const txt = r.ok
+          ? `✓ ${r.status || "tunnel ok"} · ${r.latency_ms}ms`
+          : `✗ ${r.detail || "failed"}`;
+        const b = FG.badge(txt, r.ok ? "success" : "error", false);
+        b.classList.add("clip");
+        b.title = txt;
+        return b;
+      };
+
+      const checkOne = async (px, resEl, btn) => {
+        FG.withSpinner(btn, true, "Checking…");
+        resEl.innerHTML = "";
+        let r;
+        try {
+          r = await api.post(`/proxies/${px.id}/check`);
+        } catch (ex) {
+          r = { ok: false, detail: ex.message };
+        }
+        FG.withSpinner(btn, false);
+        testResults.set(px.id, r);
+        resEl.append(resultBadge(r));
+        syncStrip();
+        return r.ok;
+      };
+
+      // runChecks tests many proxies with a small worker pool so results land
+      // row by row instead of blocking on one long request. Clicking the
+      // button again (or any Test-all trigger) cancels after in-flight calls.
+      const runChecks = async (ids) => {
+        if (!ids.length) return;
+        if (testRun) { testRun.cancelled = true; return; }
+        testRun = { cancelled: false, done: 0, total: ids.length };
+        syncTestAllBtn();
+        syncStrip();
+        const queue = [...ids];
+        const worker = async () => {
+          for (;;) {
+            if (testRun.cancelled) return;
+            const id = queue.shift();
+            if (id == null) return;
+            let r;
+            try {
+              r = await api.post(`/proxies/${id}/check`);
+            } catch (ex) {
+              if (ex.status === 401) { testRun.cancelled = true; return; }
+              r = { ok: false, detail: ex.message };
+            }
+            testResults.set(id, r);
+            testRun.done++;
+            const ref = rowRefs.get(id);
+            if (ref) {
+              ref.resEl.innerHTML = "";
+              ref.resEl.append(resultBadge(r));
+            }
+            syncTestAllBtn();
+            syncStrip();
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(6, ids.length) }, worker));
+        testRun = null;
+        syncTestAllBtn();
+        syncStrip();
+      };
+
+      /* ---- bulk deletion (selection, purge-failed, clear-all) ---- */
+      const bulkDelete = async (ids, title, message, actionLabel, doneToast) => {
+        if (!(await FG.confirm(title, message, actionLabel))) return;
+        try {
+          const r = await api.post("/proxies/bulk-delete", { ids });
+          FG.toast(doneToast(r), "success");
+          testResults.clear();
+          selected.clear();
+          await load();
+        } catch (ex) {
+          FG.toast("Failed: " + ex.message, "error");
+        }
+      };
+
+      const deleteSelected = () => {
+        const ids = [...selected];
+        if (!ids.length) return;
+        return bulkDelete(ids, "Delete proxies",
+          `Delete the ${ids.length} selected proxies? They will be removed from every provider pool that uses them.`,
+          "Delete " + ids.length,
+          (r) => `Deleted ${r.deleted} proxy${r.deleted === 1 ? "" : "ies"}` + (r.missing.length ? ` · ${r.missing.length} not found` : ""));
+      };
+
+      const removeFailed = () => {
+        const ids = [...testResults.entries()].filter(([, r]) => !r.ok).map(([id]) => id)
+          .filter((id) => allProxies.some((p) => p.id === id));
+        if (!ids.length) return;
+        const names = ids.map((id) => (allProxies.find((p) => p.id === id) || {}).name).filter(Boolean);
+        const preview = names.slice(0, 5).join(", ") + (names.length > 5 ? ` +${names.length - 5} more` : "");
+        return bulkDelete(ids, "Remove faulty proxies",
+          `Delete the ${ids.length} proxies that failed the tunnel check (${preview})? They will be removed from every provider pool that uses them.`,
+          "Delete " + ids.length,
+          (r) => `Removed ${r.deleted} faulty proxy${r.deleted === 1 ? "" : "ies"}`);
+      };
+
+      const clearAll = () => {
+        if (!allProxies.length) return;
+        return bulkDelete(allProxies.map((p) => p.id), "Clear all proxies",
+          `Delete all ${allProxies.length} proxies? They will be removed from every provider pool that uses them. This cannot be undone.`,
+          "Delete all",
+          (r) => `Deleted ${r.deleted} proxy${r.deleted === 1 ? "" : "ies"}`);
+      };
+
+      /* ---- test-all button + results strip ---- */
+      const testAllBtn = h("button", {
+        class: "btn", type: "button",
+        title: "Test every proxy tunnel with one request each and mark failures",
+        onclick: () => runChecks(allProxies.map((p) => p.id)),
+      });
+      const syncTestAllBtn = () => {
+        if (testRun) {
+          testAllBtn.classList.add("danger");
+          testAllBtn.replaceChildren(FG.icons.x(), ` Stop ${testRun.done}/${testRun.total}`);
+          testAllBtn.title = "Stop the running tunnel checks";
+        } else {
+          testAllBtn.classList.remove("danger");
+          testAllBtn.replaceChildren(FG.icons.play(), " Test all");
+          testAllBtn.title = "Test every proxy tunnel with one request each and mark failures";
+        }
+        testAllBtn.disabled = !testRun && !allProxies.length;
+      };
+
+      const stripEl = h("div");
+      const syncStrip = () => {
+        stripEl.innerHTML = "";
+        if (!testResults.size && !testRun) return;
+        let ok = 0, failed = 0;
+        for (const r of testResults.values()) r.ok ? ok++ : failed++;
+        stripEl.append(h("div", { class: "test-strip" },
+          h("span", { class: "small muted mono" },
+            testRun ? `testing ${testRun.done}/${testRun.total}…` : `${ok + failed} tested`),
+          ok ? FG.badge(ok + " ok", "success", false) : null,
+          failed ? FG.badge(failed + " failed", "error", false) : null,
+          !testRun && failed
+            ? h("button", { class: "btn sm danger", type: "button", title: "Delete every proxy that failed the check", onclick: () => removeFailed() },
+                FG.icons.trash(), ` Remove ${failed} failed`)
+            : null,
+          h("button", {
+            class: "btn ghost sm", type: "button", style: { marginLeft: "auto" },
+            onclick: () => { testResults.clear(); syncStrip(); },
+          }, "Clear results")));
+      };
+
+      /* ---- selection bar, toolbar, table ---- */
+      const bar = FG.selectionBar({
+        selected: () => selected.size,
+        total: () => shownRows().length,
+        selectAll: () => { shownRows().forEach((px) => selected.add(px.id)); syncBar(); },
+        clear: () => { selected.clear(); syncBar(); },
+        actions: () => [
+          { label: "Check selected", icon: FG.icons.play, title: "Test the selected proxy tunnels", disabled: !!testRun, onclick: () => runChecks([...selected]) },
+          { label: "Delete selected", cls: "danger", icon: FG.icons.trash, title: "Delete the selected proxies", onclick: () => deleteSelected() },
+        ],
+      });
+
+      const syncBar = () => {
+        bar.update();
+        if (headBox) headBox.sync();
+        for (const ref of rowRefs.values()) ref.box.checked = selected.has(ref.id);
+      };
+
+      const searchInput = h("input", {
+        class: "input compact", style: { width: "220px" },
+        placeholder: "Filter by name, address or provider…",
+        oninput: (e) => { query = e.target.value; renderTable(); },
+      });
+      const statusSel = h("select", { class: "select", style: { width: "auto" }, onchange: (e) => { statusFilter = e.target.value; renderTable(); } },
+        h("option", { value: "all" }, "All statuses"),
+        h("option", { value: "active" }, "Active"),
+        h("option", { value: "cooling" }, "Cooling"),
+        h("option", { value: "disabled" }, "Disabled"),
+        h("option", { value: "unassigned" }, "Unassigned"));
+      statusSel.value = statusFilter;
+      const sortSel = h("select", { class: "select", style: { width: "auto" }, onchange: (e) => { sortMode = e.target.value; renderTable(); } },
+        h("option", { value: "added" }, "Added order"),
+        h("option", { value: "name" }, "Name"),
+        h("option", { value: "errors" }, "Most errors"),
+        h("option", { value: "calls" }, "Most calls"));
+      sortSel.value = sortMode;
+      const countEl = h("span", { class: "small muted mono", style: { marginLeft: "auto" } });
+      const toolbar = h("div", { class: "toolbar" }, searchInput, statusSel, sortSel, countEl);
+      const panel = h("div", { class: "table-panel" });
+      const clearAllBtn = h("button", {
+        class: "btn danger", type: "button", title: "Delete every proxy",
+        onclick: () => clearAll(),
+      }, FG.icons.trash(), " Clear all");
+
+      const proxyRow = (px) => {
+        const resEl = h("span", { style: { display: "inline-flex", verticalAlign: "middle", marginRight: "6px" } });
+        const prior = testResults.get(px.id);
+        if (prior) resEl.append(resultBadge(prior));
+        const checkBtn = h("button", {
+          class: "btn ghost sm", type: "button",
+          title: "Test the tunnel with one request through the proxy",
+          onclick: () => checkOne(px, resEl, checkBtn),
+        }, FG.icons.play(), " Check");
+        const box = FG.rowCheck(selected, px.id, () => syncBar());
+        rowRefs.set(px.id, { id: px.id, resEl, checkBtn, box });
+        let statusEl;
+        if (!px.enabled) statusEl = FG.badge("disabled", "");
+        else if (px.cooldown_remain_ms > 0) { statusEl = FG.cooldownBadge(); statusEl.update(px.cooldown_remain_ms); }
+        else statusEl = FG.badge("active", "success");
+        const toggleBtn = h("button", {
+          class: "btn ghost sm", type: "button", onclick: async () => {
+            toggleBtn.disabled = true;
+            try {
+              await api.put("/proxies/" + px.id, { enabled: !px.enabled });
+              FG.toast(px.enabled ? "Proxy disabled" : "Proxy enabled", "success");
+              load();
+            } catch (ex) { toggleBtn.disabled = false; FG.toast("Failed: " + ex.message, "error"); }
+          },
+        }, px.enabled ? "Disable" : "Enable");
+        return h("tr", null,
+          h("td", { class: "check-cell" }, box),
+          h("td", { style: { fontWeight: "600" } }, px.name),
+          h("td", null, h("span", { class: "chip" }, px.scheme + " "), " ",
+            h("span", { class: "mono small" }, px.host),
+            px.skip_tls_verify ? " " + (() => {
+              const b = FG.badge("TLS skip", "warning", false);
+              b.title = "Certificate verification is disabled for this proxy (curl -k)";
+              return b;
+            })() : null),
+          h("td", null, (px.used_by || []).length
+            ? px.used_by.map((n) => h("a", { class: "chip", href: "#/providers", title: n }, n))
+            : h("span", { class: "small faint" }, "—")),
+          h("td", { class: "num small mono" }, FG.fmt(px.calls || 0)),
+          h("td", { class: "num small mono" }, px.errors ? h("span", { style: { color: "var(--error)" } }, FG.fmt(px.errors)) : h("span", { class: "faint" }, "—")),
+          h("td", null, resEl, statusEl),
+          h("td", { style: { textAlign: "right", whiteSpace: "nowrap" } },
+            checkBtn, " ",
+            h("button", { class: "btn ghost sm", type: "button", title: "Edit proxy", onclick: () => proxyModal(px) }, FG.icons.edit()), " ",
+            toggleBtn, " ",
+            h("button", {
+              class: "btn sm danger", type: "button", title: "Delete proxy", onclick: async () => {
+                if (!(await FG.confirm("Delete proxy", `Delete "${px.name}"? It will be removed from every provider pool that uses it.`, "Delete"))) return;
+                await api.del("/proxies/" + px.id);
+                FG.toast("Proxy deleted", "success");
+                load();
+              },
+            }, FG.icons.trash())));
+      };
+
+      const renderTable = () => {
+        syncTestAllBtn();
+        clearAllBtn.disabled = !!testRun || !allProxies.length;
+        toolbar.classList.toggle("hidden", !allProxies.length);
+        rowRefs.clear();
+        panel.innerHTML = "";
+        if (!allProxies.length) {
+          countEl.textContent = "";
+          headBox = null;
+          panel.append(FG.empty("🌐", "No egress proxies", "Define HTTP/HTTPS/SOCKS5 proxies here, then assign them to providers on the provider page.",
+            h("div", { class: "form-row", style: { justifyContent: "center" } },
+              h("button", { class: "btn", type: "button", onclick: () => importModal() }, FG.icons.plus(), " Import list"),
+              h("button", { class: "btn primary", type: "button", onclick: () => proxyModal(null) }, FG.icons.plus(), " Create proxy"))));
+          return;
+        }
+        const rows = shownRows();
+        countEl.textContent = (query.trim() || statusFilter !== "all")
+          ? `${rows.length} of ${allProxies.length} proxies`
+          : `${allProxies.length} proxies`;
+        headBox = FG.headCheck(rows, selected, () => syncBar());
+        panel.append(h("table", { class: "table" },
+          h("tr", null,
+            h("th", { class: "check-cell" }, headBox),
+            h("th", null, "Name"), h("th", null, "Address"), h("th", null, "Used by"),
+            h("th", { class: "num" }, "Calls"), h("th", { class: "num" }, "Errors"), h("th", null, "Status"),
+            h("th", { style: { textAlign: "right" } }, "Actions")),
+          ...rows.length ? rows.map(proxyRow) : [h("tr", null, h("td", { colspan: "8" },
+            FG.empty(null, "No matching proxies", "No proxies match the current filter.")))]));
+        syncBar();
+      };
+
       const load = async () => {
         const version = ++loadVersion;
         const proxies = await api.get("/proxies").catch(() => null);
         if (gen !== FG.renderGen || version !== loadVersion) return;
-        panel.innerHTML = "";
-        if (!(proxies || []).length) {
-          panel.append(FG.empty("🌐", "No egress proxies", "Define HTTP/HTTPS/SOCKS5 proxies here, then assign them to providers on the provider page.",
-            h("button", { class: "btn primary", type: "button", onclick: () => proxyModal(null) }, FG.icons.plus(), " Create proxy")));
-          return;
+        allProxies = proxies || [];
+        for (const id of [...selected]) {
+          if (!allProxies.some((p) => p.id === id)) selected.delete(id);
         }
-        panel.append(h("table", { class: "table" },
-          h("tr", null, h("th", null, "Name"), h("th", null, "Address"), h("th", null, "Used by"),
-            h("th", { class: "num" }, "Calls"), h("th", { class: "num" }, "Errors"), h("th", null, "Status"),
-            h("th", { style: { textAlign: "right" } }, "Actions")),
-          ...proxies.map((px) => {
-            const resEl = h("span", { style: { display: "inline-flex", verticalAlign: "middle", marginRight: "6px" } });
-            const checkBtn = h("button", { class: "btn ghost sm", type: "button",
-              title: "Test the tunnel with one request through the proxy" }, FG.icons.play(), " Check");
-            checkBtn.addEventListener("click", async () => {
-              FG.withSpinner(checkBtn, true, "Checking…");
-              resEl.innerHTML = "";
-              try {
-                const r = await api.post(`/proxies/${px.id}/check`);
-                const txt = r.ok
-                  ? `✓ ${r.status || "tunnel ok"} · ${r.latency_ms}ms`
-                  : `✗ ${r.detail || "failed"}`;
-                const b = FG.badge(txt, r.ok ? "success" : "error", false);
-                b.classList.add("clip"); b.title = txt;
-                resEl.append(b);
-              } catch (ex) {
-                const b = FG.badge("✗ " + ex.message, "error", false);
-                b.classList.add("clip"); b.title = ex.message;
-                resEl.append(b);
-              }
-              FG.withSpinner(checkBtn, false);
-            });
-            let statusEl;
-            if (!px.enabled) statusEl = FG.badge("disabled", "");
-            else if (px.cooldown_remain_ms > 0) { statusEl = FG.cooldownBadge(); statusEl.update(px.cooldown_remain_ms); }
-            else statusEl = FG.badge("active", "success");
-            const toggleBtn = h("button", {
-              class: "btn ghost sm", type: "button", onclick: async () => {
-                toggleBtn.disabled = true;
-                try {
-                  await api.put("/proxies/" + px.id, { enabled: !px.enabled });
-                  FG.toast(px.enabled ? "Proxy disabled" : "Proxy enabled", "success");
-                  load();
-                } catch (ex) { toggleBtn.disabled = false; FG.toast("Failed: " + ex.message, "error"); }
-              },
-            }, px.enabled ? "Disable" : "Enable");
-            return h("tr", null,
-              h("td", { style: { fontWeight: "600" } }, px.name),
-              h("td", null, h("span", { class: "chip" }, px.scheme + " "), " ",
-                h("span", { class: "mono small" }, px.host),
-                px.skip_tls_verify ? " " + (() => {
-                  const b = FG.badge("TLS skip", "warning", false);
-                  b.title = "Certificate verification is disabled for this proxy (curl -k)";
-                  return b;
-                })() : null),
-              h("td", null, (px.used_by || []).length
-                ? px.used_by.map((n) => h("a", { class: "chip", href: "#/providers", title: n }, n))
-                : h("span", { class: "small faint" }, "—")),
-              h("td", { class: "num small mono" }, FG.fmt(px.calls || 0)),
-              h("td", { class: "num small mono" }, px.errors ? h("span", { style: { color: "var(--error)" } }, FG.fmt(px.errors)) : h("span", { class: "faint" }, "—")),
-              h("td", null, resEl, statusEl),
-              h("td", { style: { textAlign: "right", whiteSpace: "nowrap" } },
-                checkBtn, " ",
-                h("button", { class: "btn ghost sm", type: "button", title: "Edit proxy", onclick: () => proxyModal(px) }, FG.icons.edit()), " ",
-                toggleBtn, " ",
-                h("button", {
-                  class: "btn sm danger", type: "button", title: "Delete proxy", onclick: async () => {
-                    if (!(await FG.confirm("Delete proxy", `Delete "${px.name}"? It will be removed from every provider pool that uses it.`, "Delete"))) return;
-                    await api.del("/proxies/" + px.id);
-                    FG.toast("Proxy deleted", "success");
-                    load();
-                  },
-                }, FG.icons.trash())));
-          })));
+        for (const id of [...testResults.keys()]) {
+          if (!allProxies.some((p) => p.id === id)) testResults.delete(id);
+        }
+        renderTable();
       };
 
       content.append(
         h("div", { class: "page-head" },
           h("div", null, h("h1", null, "Proxies"), h("p", null, FG.pages.proxies.sub)),
           h("div", { class: "page-actions" },
+            testAllBtn,
             h("button", { class: "btn", type: "button", onclick: () => importModal() }, FG.icons.plus(), " Import list"),
-            h("button", { class: "btn primary", type: "button", onclick: () => proxyModal(null) }, FG.icons.plus(), " Create proxy"))),
-        panel);
+            h("button", { class: "btn primary", type: "button", onclick: () => proxyModal(null) }, FG.icons.plus(), " Create proxy"),
+            clearAllBtn)),
+        toolbar, bar, stripEl, panel);
       await load();
       if (gen !== FG.renderGen) return;
     },
@@ -1785,6 +2033,11 @@
       };
       const examples = FG.requestExamples(revealKey, saveOriginal);
       let loadVersion = 0;
+      const selected = new Set();  // endpoint key ids checked in the table
+      let allKeys = [];
+      let query = "";
+      let headBox = null;
+      const rowBoxes = new Map();   // id -> checkbox, for select-all updates
 
       const keyModal = (existing) => {
         const isEdit = !!existing;
@@ -1850,6 +2103,126 @@
           [h("button", { class: "btn", type: "button", onclick: () => modal.close() }, "Done")]);
       };
 
+      let usageMap = {};
+      const countEl = h("span", { class: "small muted mono", style: { marginLeft: "auto" } });
+      const searchInput = h("input", {
+        class: "input compact", style: { width: "220px" }, placeholder: "Filter keys…",
+        oninput: (e) => { query = e.target.value; renderTable(); },
+      });
+      const toolbar = h("div", { class: "toolbar" }, searchInput, countEl);
+
+      const deleteSelected = async () => {
+        const ids = [...selected];
+        if (!ids.length) return;
+        if (!(await FG.confirm("Delete API keys",
+          `Delete the ${ids.length} selected API keys? Apps using them will immediately lose access.`,
+          "Delete " + ids.length))) return;
+        try {
+          const r = await api.post("/endpoint-keys/bulk-delete", { ids });
+          FG.toast(`Deleted ${r.deleted} API key${r.deleted === 1 ? "" : "s"}` + (r.missing.length ? ` · ${r.missing.length} not found` : ""), "success");
+          selected.clear();
+          await load();
+        } catch (ex) { FG.toast("Failed: " + ex.message, "error"); }
+      };
+
+      const bar = FG.selectionBar({
+        selected: () => selected.size,
+        total: () => shownKeys().length,
+        selectAll: () => { shownKeys().forEach((k) => selected.add(k.id)); syncBar(); },
+        clear: () => { selected.clear(); syncBar(); },
+        actions: () => [
+          { label: "Delete selected", cls: "danger", icon: FG.icons.trash, title: "Delete the selected API keys", onclick: () => deleteSelected() },
+        ],
+      });
+      const syncBar = () => {
+        bar.update();
+        if (headBox) headBox.sync();
+        for (const [id, box] of rowBoxes) box.checked = selected.has(id);
+      };
+
+      const shownKeys = () => {
+        const q = query.trim().toLowerCase();
+        if (!q) return allKeys;
+        return allKeys.filter((k) =>
+          k.name.toLowerCase().includes(q) || (k.key_prefix || "").toLowerCase().includes(q));
+      };
+
+      const keyRow = (comboName) => (k) => {
+        const keyAction = h("button", { class: "btn ghost sm", type: "button",
+          onclick: () => k.can_copy ? FG.copy(() => revealKey(k.id), keyAction) : saveOriginal(k),
+        }, k.can_copy ? FG.icons.copy() : null, k.can_copy ? " Copy key" : "Save original key");
+        const toggleBtn = h("button", {
+          class: "btn ghost sm", type: "button", onclick: async () => {
+            toggleBtn.disabled = true;
+            try {
+              await api.put("/endpoint-keys/" + k.id, { enabled: !k.enabled });
+              FG.toast(k.enabled ? "Key disabled" : "Key enabled", "success");
+              load();
+            } catch (ex) {
+              toggleBtn.disabled = false;
+              FG.toast("Failed: " + ex.message, "error");
+            }
+          },
+        }, k.enabled ? "Disable" : "Enable");
+        const box = FG.rowCheck(selected, k.id, () => syncBar());
+        rowBoxes.set(k.id, box);
+        return h("tr", null,
+          h("td", { class: "check-cell" }, box),
+          h("td", { style: { fontWeight: "600" } }, k.name),
+          h("td", null, h("span", { class: "chip" }, FG.icons.lock(), " ", k.key_prefix + "…"), " ", keyAction),
+          h("td", null, k.default_combo_id
+            ? FG.badge("→ " + (comboName(k.default_combo_id) || "#" + k.default_combo_id), "info")
+            : FG.badge("auto", "", false),
+            " ", (k.allowed_models || []).length ? h("span", { class: "small muted" }, `${k.allowed_models.length} models`) : h("span", { class: "small faint" }, "all models")),
+          h("td", null,
+            h("span", { class: "small mono" }, `rpm ${k.rpm_limit || "∞"} · tpm ${k.tpm_limit || "∞"}`)),
+          h("td", { class: "num small mono" }, (() => {
+            const u = usageMap[k.id];
+            if (!u || !u.requests) return h("span", { class: "faint" }, "—");
+            return h("span", null,
+              FG.fmt(u.requests) + " req",
+              u.errors ? h("span", { style: { color: "var(--error)" } }, " · " + FG.fmt(u.errors) + " fail") : null,
+              h("span", { class: "faint" }, " · " + FG.fmt(u.input_tokens + u.output_tokens) + " tok"));
+          })()),
+          h("td", { class: "num" }, FG.quotaBar(k.quota_used_tokens, k.quota_tokens)),
+          h("td", null, k.enabled ? FG.badge("active", "success") : FG.badge("disabled", "")),
+          h("td", { style: { textAlign: "right", whiteSpace: "nowrap" } },
+            h("button", { class: "btn ghost sm", type: "button", title: "Edit key", onclick: () => keyModal(k) }, FG.icons.edit()), " ",
+            toggleBtn, " ",
+            h("button", {
+              class: "btn sm danger", type: "button", title: "Delete key", onclick: async () => {
+                if (!(await FG.confirm("Delete API key", `Apps using "${k.name}" will immediately lose access. Delete?`, "Delete"))) return;
+                await api.del("/endpoint-keys/" + k.id);
+                FG.toast("Key deleted", "success");
+                load();
+              },
+            }, FG.icons.trash())));
+      };
+
+      const renderTable = () => {
+        rowBoxes.clear();
+        panel.innerHTML = "";
+        toolbar.classList.toggle("hidden", !allKeys.length);
+        countEl.textContent = allKeys.length
+          ? ((query.trim() ? shownKeys().length + " of " + allKeys.length : allKeys.length) + " key" + (allKeys.length === 1 ? "" : "s"))
+          : "";
+        if (!allKeys.length) {
+          headBox = null;
+          panel.append(FG.empty("🔑", "No API keys", "Create a key and point your apps at the gateway's /v1 endpoints.",
+            h("button", { class: "btn primary", type: "button", onclick: () => keyModal(null) }, FG.icons.plus(), " Create API key")));
+          return;
+        }
+        const comboName = (id) => { const c = combos.find((x) => x.id === id); return c ? c.name : null; };
+        const rows = shownKeys();
+        headBox = FG.headCheck(rows, selected, () => syncBar());
+        panel.append(h("table", { class: "table" },
+          h("tr", null, h("th", { class: "check-cell" }, headBox), h("th", null, "Name"), h("th", null, "Key"), h("th", null, "Routing"),
+            h("th", null, "Limits"), h("th", { class: "num" }, "24h usage"), h("th", { class: "num" }, "Quota"), h("th", null, "Status"), h("th", { style: { textAlign: "right" } }, "Actions")),
+          ...rows.length ? rows.map(keyRow(comboName)) : [h("tr", null, h("td", { colspan: "9" },
+            FG.empty(null, "No matching keys", `No API keys match "${query}".`)))]));
+        syncBar();
+      };
+
       const load = async () => {
         const version = ++loadVersion;
         const [keys, fetchedCombos, stats] = await Promise.all([
@@ -1859,69 +2232,16 @@
         ]);
         if (gen !== FG.renderGen || version !== loadVersion) return;
         combos = fetchedCombos || [];
-        examples.update(keys || []);
-        const usage = {};
+        allKeys = keys || [];
+        examples.update(allKeys);
+        usageMap = {};
         for (const u of (stats && stats.by_endpoint) || []) {
-          usage[u.endpoint_id] = u;
+          usageMap[u.endpoint_id] = u;
         }
-        panel.innerHTML = "";
-        if (!(keys || []).length) {
-          panel.append(FG.empty("🔑", "No API keys", "Create a key and point your apps at the gateway's /v1 endpoints.",
-            h("button", { class: "btn primary", type: "button", onclick: () => keyModal(null) }, FG.icons.plus(), " Create API key")));
-          return;
+        for (const id of [...selected]) {
+          if (!allKeys.some((k) => k.id === id)) selected.delete(id);
         }
-        const comboName = (id) => { const c = combos.find((x) => x.id === id); return c ? c.name : null; };
-        panel.append(h("table", { class: "table" },
-          h("tr", null, h("th", null, "Name"), h("th", null, "Key"), h("th", null, "Routing"),
-            h("th", null, "Limits"), h("th", { class: "num" }, "24h usage"), h("th", { class: "num" }, "Quota"), h("th", null, "Status"), h("th", { style: { textAlign: "right" } }, "Actions")),
-          ...keys.map((k) => {
-            const keyAction = h("button", { class: "btn ghost sm", type: "button",
-              onclick: () => k.can_copy ? FG.copy(() => revealKey(k.id), keyAction) : saveOriginal(k),
-            }, k.can_copy ? FG.icons.copy() : null, k.can_copy ? " Copy key" : "Save original key");
-            const toggleBtn = h("button", {
-              class: "btn ghost sm", type: "button", onclick: async () => {
-                toggleBtn.disabled = true;
-                try {
-                  await api.put("/endpoint-keys/" + k.id, { enabled: !k.enabled });
-                  FG.toast(k.enabled ? "Key disabled" : "Key enabled", "success");
-                  load();
-                } catch (ex) {
-                  toggleBtn.disabled = false;
-                  FG.toast("Failed: " + ex.message, "error");
-                }
-              },
-            }, k.enabled ? "Disable" : "Enable");
-            return h("tr", null,
-              h("td", { style: { fontWeight: "600" } }, k.name),
-              h("td", null, h("span", { class: "chip" }, FG.icons.lock(), " ", k.key_prefix + "…"), " ", keyAction),
-              h("td", null, k.default_combo_id
-                ? FG.badge("→ " + (comboName(k.default_combo_id) || "#" + k.default_combo_id), "info")
-                : FG.badge("auto", "", false),
-                " ", (k.allowed_models || []).length ? h("span", { class: "small muted" }, `${k.allowed_models.length} models`) : h("span", { class: "small faint" }, "all models")),
-              h("td", null,
-                h("span", { class: "small mono" }, `rpm ${k.rpm_limit || "∞"} · tpm ${k.tpm_limit || "∞"}`)),
-              h("td", { class: "num small mono" }, (() => {
-                const u = usage[k.id];
-                if (!u || !u.requests) return h("span", { class: "faint" }, "—");
-                return h("span", null,
-                  FG.fmt(u.requests) + " req",
-                  u.errors ? h("span", { style: { color: "var(--error)" } }, " · " + FG.fmt(u.errors) + " fail") : null,
-                  h("span", { class: "faint" }, " · " + FG.fmt(u.input_tokens + u.output_tokens) + " tok"));
-              })()),
-              h("td", { class: "num" }, FG.quotaBar(k.quota_used_tokens, k.quota_tokens)),
-              h("td", null, k.enabled ? FG.badge("active", "success") : FG.badge("disabled", "")),
-              h("td", { style: { textAlign: "right", whiteSpace: "nowrap" } },
-                h("button", { class: "btn ghost sm", type: "button", title: "Edit key", onclick: () => keyModal(k) }, FG.icons.edit()), " ",
-                toggleBtn, " ",
-                h("button", {
-                  class: "btn sm danger", type: "button", title: "Delete key", onclick: async () => {
-                    if (!(await FG.confirm("Delete API key", `Apps using "${k.name}" will immediately lose access. Delete?`, "Delete"))) return;
-                    await api.del("/endpoint-keys/" + k.id);
-                    FG.toast("Key deleted", "success");
-                    load();
-                  },
-                }, FG.icons.trash())));
-          })));
+        renderTable();
       };
 
       content.append(
@@ -1929,6 +2249,8 @@
           h("div", null, h("h1", null, "API Keys"), h("p", null, FG.pages.keys.sub)),
           h("div", { class: "page-actions" }, h("button", { class: "btn primary", type: "button", onclick: () => keyModal(null) }, FG.icons.plus(), " Create API key"))),
         examples.element,
+        toolbar,
+        bar,
         panel);
       await load();
       if (gen !== FG.renderGen) return;

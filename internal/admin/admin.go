@@ -138,6 +138,7 @@ func (a *Admin) Register(mux *http.ServeMux) {
 	auth("GET /admin/api/proxies", a.handleListProxies)
 	auth("POST /admin/api/proxies", a.handleCreateProxy)
 	auth("POST /admin/api/proxies/bulk", a.handleBulkCreateProxies)
+	auth("POST /admin/api/proxies/bulk-delete", a.handleBulkDeleteProxies)
 	auth("PUT /admin/api/proxies/{id}", a.handleUpdateProxy)
 	auth("DELETE /admin/api/proxies/{id}", a.handleDeleteProxy)
 	auth("POST /admin/api/proxies/{id}/check", a.handleCheckProxy)
@@ -157,6 +158,7 @@ func (a *Admin) Register(mux *http.ServeMux) {
 	auth("POST /admin/api/endpoint-keys/{id}/reveal", a.handleRevealEndpoint)
 	auth("PUT /admin/api/endpoint-keys/{id}/secret", a.handleSaveEndpointSecret)
 	auth("POST /admin/api/endpoint-keys", a.handleCreateEndpoint)
+	auth("POST /admin/api/endpoint-keys/bulk-delete", a.handleBulkDeleteEndpoints)
 	auth("PUT /admin/api/endpoint-keys/{id}", a.handleUpdateEndpoint)
 	auth("DELETE /admin/api/endpoint-keys/{id}", a.handleDeleteEndpoint)
 	auth("GET /admin/api/stats", a.handleStats)
@@ -964,6 +966,32 @@ func (a *Admin) handleUpdateProxy(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+// scrubProxyIDs removes the given ids from every provider pool. Unknown ids
+// are ignored at snapshot-build time anyway, but keeping the config clean
+// avoids surprises. Best-effort: a provider that fails to update is skipped
+// so one bad row cannot block proxy deletion.
+func (a *Admin) scrubProxyIDs(ids map[int64]bool) {
+	provs, err := a.St.ListProviders()
+	if err != nil {
+		return
+	}
+	for _, p := range provs {
+		kept := make([]int64, 0, len(p.ProxyIDs))
+		removed := false
+		for _, pid := range p.ProxyIDs {
+			if ids[pid] {
+				removed = true
+				continue
+			}
+			kept = append(kept, pid)
+		}
+		if removed {
+			p.ProxyIDs = kept
+			a.St.UpdateProvider(&p)
+		}
+	}
+}
+
 func (a *Admin) handleDeleteProxy(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r, "id")
 	if !ok {
@@ -974,30 +1002,69 @@ func (a *Admin) handleDeleteProxy(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, err)
 		return
 	}
-	// scrub the id from every provider pool; unknown ids are ignored at
-	// build time anyway, but keeping the config clean avoids surprises
-	if provs, err := a.St.ListProviders(); err == nil {
-		for _, p := range provs {
-			kept := make([]int64, 0, len(p.ProxyIDs))
-			for _, pid := range p.ProxyIDs {
-				if pid != id {
-					kept = append(kept, pid)
-				}
-			}
-			if len(kept) != len(p.ProxyIDs) {
-				p.ProxyIDs = kept
-				if err := a.St.UpdateProvider(&p); err != nil {
-					errJSON(w, err)
-					return
-				}
-			}
-		}
-	}
+	a.scrubProxyIDs(map[int64]bool{id: true})
 	if err := a.rebuild(); err != nil {
 		errJSON(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// handleBulkDeleteProxies removes many proxies in one request: one store
+// transaction, one provider-pool scrub pass, one snapshot rebuild. Ids that
+// don't exist are reported as missing and change nothing.
+func (a *Admin) handleBulkDeleteProxies(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		IDs []int64 `json:"ids"`
+	}
+	if !jsonBody(w, r, &req) {
+		return
+	}
+	if len(req.IDs) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "ids required"})
+		return
+	}
+	rows, err := a.St.ListProxies()
+	if err != nil {
+		errJSON(w, err)
+		return
+	}
+	exist := make(map[int64]bool, len(rows))
+	for _, row := range rows {
+		exist[row.ID] = true
+	}
+	doomed := make(map[int64]bool, len(req.IDs))
+	var missing []int64
+	for _, id := range req.IDs {
+		if doomed[id] {
+			continue // duplicate ids in the request count once
+		}
+		if exist[id] {
+			doomed[id] = true
+		} else {
+			missing = append(missing, id)
+		}
+	}
+	if len(doomed) > 0 {
+		ids := make([]int64, 0, len(doomed))
+		for id := range doomed {
+			ids = append(ids, id)
+		}
+		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+		if _, err := a.St.DeleteProxiesByIDs(ids); err != nil {
+			errJSON(w, err)
+			return
+		}
+		a.scrubProxyIDs(doomed)
+		if err := a.rebuild(); err != nil {
+			errJSON(w, err)
+			return
+		}
+	}
+	if missing == nil {
+		missing = []int64{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": len(doomed), "missing": missing})
 }
 
 // handleCheckProxy verifies the tunnel by issuing one GET through the proxy.
@@ -1722,6 +1789,59 @@ func (a *Admin) handleDeleteEndpoint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// handleBulkDeleteEndpoints removes many client keys in one request: one
+// store transaction, one snapshot rebuild. Ids that don't exist are reported
+// as missing and change nothing.
+func (a *Admin) handleBulkDeleteEndpoints(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		IDs []int64 `json:"ids"`
+	}
+	if !jsonBody(w, r, &req) {
+		return
+	}
+	if len(req.IDs) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "ids required"})
+		return
+	}
+	es, err := a.St.ListEndpointKeys()
+	if err != nil {
+		errJSON(w, err)
+		return
+	}
+	exist := make(map[int64]bool, len(es))
+	for _, e := range es {
+		exist[e.ID] = true
+	}
+	doomed := make([]int64, 0, len(req.IDs))
+	seen := map[int64]bool{}
+	var missing []int64
+	for _, id := range req.IDs {
+		if seen[id] {
+			continue // duplicate ids in the request count once
+		}
+		seen[id] = true
+		if exist[id] {
+			doomed = append(doomed, id)
+		} else {
+			missing = append(missing, id)
+		}
+	}
+	if len(doomed) > 0 {
+		if _, err := a.St.DeleteEndpointKeysByIDs(doomed); err != nil {
+			errJSON(w, err)
+			return
+		}
+		if err := a.rebuild(); err != nil {
+			errJSON(w, err)
+			return
+		}
+	}
+	if missing == nil {
+		missing = []int64{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": len(doomed), "missing": missing})
 }
 
 // ---- stats + health ----
