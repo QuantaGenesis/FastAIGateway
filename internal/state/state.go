@@ -67,19 +67,20 @@ func (k *Key) TakeRPM() bool {
 }
 
 type Provider struct {
-	MaxInflight  int
-	Runtime      *ProviderState
-	ID           int64
-	Name         string
-	BaseURL      string
-	Protocol     string // openai|anthropic
-	AuthHeader   string
-	ExtraHeaders map[string]string
-	Enabled      bool
-	Keys         []*Key // all keys of the provider, ordered by id
-	Client       *http.Client
-	Proxies      []*Proxy       // ordered egress pool; empty = direct egress
-	ProxyCursor  *atomic.Uint64 // pool round-robin cursor, shared across rebuilds
+	MaxInflight   int
+	Runtime       *ProviderState
+	ID            int64
+	Name          string
+	BaseURL       string
+	Protocol      string // openai|anthropic
+	AuthHeader    string
+	ExtraHeaders  map[string]string
+	Enabled       bool
+	Keys          []*Key // all keys of the provider, ordered by id
+	Client        *http.Client
+	ProxyRequired bool           // provider has assigned proxy IDs, including disabled members
+	Proxies       []*Proxy       // usable egress pool in configured order
+	ProxyCursor   *atomic.Uint64 // pool round-robin cursor, shared across rebuilds
 }
 
 // HasKey reports whether any usable key exists in the full provider pool.
@@ -94,14 +95,15 @@ func (p *Provider) HasKey(excluded func(int64) bool, nowMS int64) bool {
 
 // Model is a provider catalog entry. Name is what the provider expects.
 type Model struct {
-	ID            int64
-	Name          string
-	ProviderID    int64
-	Provider      *Provider
-	Enabled       bool
-	InputPrice    float64 // per 1M tokens
-	OutputPrice   float64
-	ContextWindow int
+	ID                              int64
+	Name                            string
+	ProviderID                      int64
+	Provider                        *Provider
+	Enabled                         bool
+	InputPrice                      float64 // per 1M tokens
+	OutputPrice                     float64
+	CacheReadPrice, CacheWritePrice *float64
+	ContextWindow                   int
 }
 
 // Step is one combo candidate: a provider, one of its models, and a key
@@ -512,7 +514,7 @@ func (m *Manager) Build(st *store.Store, decrypt func([]byte) (string, error)) e
 		prov := &Provider{MaxInflight: p.MaxInflight, Runtime: m.clients[p.ID].runtime,
 			ID: p.ID, Name: p.Name, BaseURL: p.BaseURL, Protocol: p.Protocol,
 			AuthHeader: p.AuthHeader, ExtraHeaders: p.ExtraHeaders, Enabled: p.Enabled,
-			Client: client, ProxyCursor: cur,
+			Client: client, ProxyCursor: cur, ProxyRequired: len(p.ProxyIDs) > 0,
 		}
 		for _, pid := range p.ProxyIDs {
 			if px := snap.Proxies[pid]; px != nil && px.Enabled {
@@ -568,6 +570,7 @@ func (m *Manager) Build(st *store.Store, decrypt func([]byte) (string, error)) e
 			ID: mr.ID, Name: mr.Name,
 			ProviderID: mr.ProviderID, Provider: snap.Providers[mr.ProviderID],
 			Enabled: mr.Enabled, InputPrice: mr.InputPrice, OutputPrice: mr.OutputPrice,
+			CacheReadPrice: mr.CacheReadPrice, CacheWritePrice: mr.CacheWritePrice,
 			ContextWindow: mr.ContextWindow,
 		}
 	}

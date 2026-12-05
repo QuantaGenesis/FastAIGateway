@@ -12,6 +12,7 @@ import (
 
 	"fastgateway/internal/route"
 	"fastgateway/internal/state"
+	"fastgateway/internal/tokens"
 	"fastgateway/internal/translate"
 )
 
@@ -35,47 +36,24 @@ func commit(ri *reqInfo, resp *http.Response, ct string) {
 	ri.committed = true
 }
 
-type tokenUsage struct {
-	Prompt     *int64 `json:"prompt_tokens"`
-	Completion int64  `json:"completion_tokens"`
-	Input      *int64 `json:"input_tokens"`
-	Output     *int64 `json:"output_tokens"`
-	CacheRead  int64  `json:"cache_read_input_tokens"`
-	CacheWrite int64  `json:"cache_creation_input_tokens"`
-}
-type counts struct {
-	in, out           int64
-	knownIn, knownOut bool
+// Complete missing counters only when returning usage. Before a response is
+// committed a failed attempt charges only explicitly reported tokens.
+func (ri *reqInfo) settleCounts(c tokens.Counts, text *generatedText, estimate bool) tokens.Counts {
+	if estimate && !c.HasInput {
+		body := ri.upstreamBody
+		if body == nil {
+			body = ri.body
+		}
+		c.Input = max(c.Input, tokens.PromptEstimate(ri.upstreamModel, body))
+	}
+	if estimate && !c.HasOutput {
+		c.Output = max(c.Output, text.count(ri.upstreamModel))
+	}
+	ri.metered = c
+	ri.attemptEstimated = estimate && (!c.HasInput || !c.HasOutput)
+	return c
 }
 
-func (c *counts) apply(u *tokenUsage) {
-	if u == nil {
-		return
-	}
-	if u.Prompt != nil {
-		c.in = *u.Prompt
-		c.out = u.Completion
-		c.knownIn = true
-		c.knownOut = true
-	}
-	if u.Input != nil {
-		c.in = *u.Input + u.CacheRead + u.CacheWrite
-		c.knownIn = true
-	}
-	if u.Output != nil {
-		c.out = *u.Output
-		c.knownOut = true
-	}
-}
-func (c counts) tokens(reqLen, outLen int) (int64, int64) {
-	if !c.knownIn {
-		c.in = int64(reqLen) / 4
-	}
-	if !c.knownOut {
-		c.out = int64(outLen) / 4
-	}
-	return c.in, c.out
-}
 func (g *Gateway) forward(ri *reqInfo, proto string, resp *http.Response, start time.Time, timer *time.Timer, res *route.AttemptResult) (int64, int64, error) {
 	if ri.stream {
 		return forwardStream(ri, proto, resp, start, timer, res)
@@ -87,35 +65,52 @@ func (g *Gateway) forward(ri *reqInfo, proto string, resp *http.Response, start 
 	if len(body) > nonStreamRespLimit {
 		return 0, 0, fmt.Errorf("upstream response too large")
 	}
-	var envelope struct{ Usage *tokenUsage }
+	if ri.debug != nil {
+		ri.debug.CaptureResponse(body)
+	}
+	var envelope struct {
+		Usage  *tokens.Report
+		Status string
+		Error  json.RawMessage
+	}
 	if err = json.Unmarshal(body, &envelope); err != nil {
 		return 0, 0, fmt.Errorf("invalid upstream JSON: %w", err)
 	}
-	var c counts
-	c.apply(envelope.Usage)
-	in, out := c.tokens(len(ri.body), len(body))
-	if ri.r.URL.Path == "/v1/messages/count_tokens" {
-		in, out = 0, 0
+	reported := envelope.Usage.Counts()
+	if populated(envelope.Error) || ri.r.URL.Path == "/v1/responses" && envelope.Status == "failed" {
+		ri.settleCounts(reported, nil, false)
+		return reported.Input, reported.Output, classifyUpstreamError(envelope.Error, body)
 	}
-	if proto != ri.clientProto {
-		if proto == "anthropic" {
-			body, err = translate.AnthRespToOAI(body, ri.modelName)
-		} else {
-			body, err = translate.OAIRespToAnth(body, ri.modelName)
+	var text generatedText
+	switch ri.r.URL.Path {
+	case "/v1/messages/count_tokens":
+		reported = tokens.Counts{HasInput: true, HasOutput: true}
+	case "/v1/embeddings":
+		reported.Output, reported.HasOutput = 0, true
+	default:
+		if !reported.HasOutput {
+			responseText(body, &text)
 		}
+	}
+	c := ri.settleCounts(reported, &text, true)
+	if proto != ri.clientProto {
+		body, err = translate.Response(body, proto, ri.modelName, c)
 		if err != nil {
-			return 0, 0, err
+			// Translation failed before delivery. Keep only provider-reported usage.
+			ri.settleCounts(reported, nil, false)
+			return reported.Input, reported.Output, err
 		}
 	}
 	commit(ri, resp, "application/json")
 	_, err = ri.w.Write(body)
-	return in, out, err
+	return c.Input, c.Output, err
 }
 
 const maxEventBytes = 16 << 20
 
 // Keep SSE framing (including CRLF and comments) intact on native routes.
-func readEvent(r *bufio.Reader) (frame, payload []byte, err error) {
+func readEvent(r *bufio.Reader, scratch []byte) (frame, payload []byte, err error) {
+	frame = scratch[:0]
 	lineStart := 0
 	for {
 		chunk, e := r.ReadSlice('\n')
@@ -162,90 +157,53 @@ func readEvent(r *bufio.Reader) (frame, payload []byte, err error) {
 	}
 }
 
-type streamEvent struct {
-	Type         string
-	Delta        json.RawMessage
-	Error        json.RawMessage
-	Usage        *tokenUsage
-	Message      *struct{ Usage *tokenUsage }
-	Response     *struct{ Usage *tokenUsage }
-	ContentBlock *struct{ Type, Text string } `json:"content_block"`
-	Item         *struct{ Type string }
-	Choices      []struct {
-		Delta struct {
-			Content          string
-			Refusal          string
-			ReasoningContent string          `json:"reasoning_content"`
-			ToolCalls        json.RawMessage `json:"tool_calls"`
-			FunctionCall     json.RawMessage `json:"function_call"`
-			Audio            json.RawMessage
-		}
-		FinishReason *string `json:"finish_reason"`
-	}
-}
-
-func (e *streamEvent) content() bool {
-	if len(e.Choices) > 0 {
-		d := e.Choices[0].Delta
-		return d.Content != "" || d.Refusal != "" || d.ReasoningContent != "" || len(d.ToolCalls) > 2 || len(d.FunctionCall) > 2 || len(d.Audio) > 2
-	}
-	if e.Type == "content_block_start" && e.ContentBlock != nil {
-		return e.ContentBlock.Type != "text" || e.ContentBlock.Text != ""
-	}
-	if e.Type == "response.output_item.added" && e.Item != nil {
-		return e.Item.Type != "message"
-	}
-	return e.Type == "content_block_delta" || strings.HasSuffix(e.Type, ".delta")
-}
-
-type streamFailure struct {
+type upstreamFailure struct {
 	status  int
 	message string
 	native  []byte
 }
 
-func (e *streamFailure) Error() string { return e.message }
-func classifyStreamFailure(raw json.RawMessage, data []byte) *streamFailure {
+func (e *upstreamFailure) Error() string { return e.message }
+func classifyUpstreamError(raw json.RawMessage, data []byte) *upstreamFailure {
 	var detail struct{ Type, Code, Message string }
 	_ = json.Unmarshal(raw, &detail)
-	code := detail.Type
-	if code == "" {
-		code = detail.Code
-	}
 	status := 502
-	switch code {
-	case "rate_limit_error", "rate_limit_exceeded", "insufficient_quota":
-		status = 429
-	case "authentication_error", "invalid_api_key":
-		status = 401
-	case "permission_error":
-		status = 403
-	case "invalid_request_error":
-		status = 400
-	case "overloaded_error":
-		status = 503
+	for _, code := range []string{detail.Code, detail.Type} {
+		switch code {
+		case "rate_limit_error", "rate_limit_exceeded", "insufficient_quota":
+			status = 429
+		case "authentication_error", "invalid_api_key":
+			status = 401
+		case "permission_error", "permission_denied":
+			status = 403
+		case "invalid_request_error", "context_length_exceeded":
+			status = 400
+		case "overloaded_error":
+			status = 503
+		default:
+			continue
+		}
+		break
 	}
 	if detail.Message == "" {
-		detail.Message = "upstream reported a stream error"
+		detail.Message = "upstream reported an error"
 	}
-	return &streamFailure{status: status, message: detail.Message, native: data}
+	return &upstreamFailure{status: status, message: detail.Message, native: data}
 }
 func forwardStream(ri *reqInfo, proto string, resp *http.Response, start time.Time, timer *time.Timer, res *route.AttemptResult) (int64, int64, error) {
 	if !strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
 		return 0, 0, fmt.Errorf("expected an upstream SSE response")
 	}
+	var reported tokens.Accumulator
+	var c tokens.Counts
 	var tr translate.StreamTranslator
 	if proto != ri.clientProto {
-		if proto == "anthropic" {
-			tr = translate.NewAnthToOAI(ri.modelName)
-		} else {
-			tr = translate.NewOAIToAnth(ri.modelName)
-		}
+		tr = translate.NewStream(proto, ri.modelName, &c)
 	}
 	reader := bufio.NewReaderSize(resp.Body, 8192)
 	var pending bytes.Buffer
-	var c counts
-	written := 0
+	var scratch []byte
+	var generated generatedText
 	controller := http.NewResponseController(ri.w)
 	write := func(b []byte) error {
 		if len(b) == 0 {
@@ -264,8 +222,9 @@ func forwardStream(ri *reqInfo, proto string, resp *http.Response, start time.Ti
 		return controller.Flush()
 	}
 	fail := func(err error, raw []byte) (int64, int64, error) {
+		c = ri.settleCounts(reported.Totals(), &generated, ri.committed)
 		if !ri.committed {
-			return 0, 0, err
+			return c.Input, c.Output, err
 		}
 		if raw == nil {
 			detail := map[string]string{"type": "api_error", "message": err.Error()}
@@ -283,35 +242,66 @@ func forwardStream(ri *reqInfo, proto string, resp *http.Response, start time.Ti
 			raw = []byte(prefix + string(b) + "\n\n")
 		}
 		write(raw)
-		in, out := c.tokens(len(ri.body), written)
-		return in, out, err
+		return c.Input, c.Output, err
 	}
+	var event streamEvent
 	for {
-		frame, data, err := readEvent(reader)
+		frame, data, err := readEvent(reader, scratch)
+		if cap(frame) <= 64<<10 {
+			scratch = frame
+		} else {
+			scratch = nil
+		}
 		if err != nil {
 			return fail(fmt.Errorf("upstream stream interrupted: %w", err), nil)
 		}
 		done := bytes.Equal(data, []byte("[DONE]"))
-		var event streamEvent
+		// Clear reused elements: encoding/json preserves omitted struct fields.
+		choices := event.Choices
+		if cap(choices) > 32 {
+			choices = nil
+		}
+		clear(choices)
+		event = streamEvent{Choices: choices[:0]}
+		hasContent := false
 		if len(data) > 0 && !done {
 			if err = json.Unmarshal(data, &event); err != nil {
 				return fail(fmt.Errorf("invalid upstream SSE payload"), nil)
 			}
-			if event.Type == "error" || event.Type == "response.failed" || len(event.Error) > 0 && string(event.Error) != "null" {
+			reported.Apply(event.Usage)
+			if event.Message != nil {
+				reported.Apply(event.Message.Usage)
+				// Anthropic's initial output count is provisional.
+				if event.Type == "message_start" {
+					reported.Message.HasOutput = false
+				}
+			}
+			responseStatus := ""
+			rawError := event.Error
+			if event.Response != nil {
+				reported.Apply(event.Response.Usage)
+				responseStatus = event.Response.Status
+				if populated(event.Response.Error) {
+					rawError = event.Response.Error
+				}
+			}
+			if event.Type == "error" || event.Type == "response.failed" || event.Type == "response.error" || responseStatus == "failed" || populated(rawError) {
+				if !populated(rawError) {
+					rawError = data
+				}
 				var raw []byte
 				if tr == nil {
 					raw = frame
 				}
-				return fail(classifyStreamFailure(event.Error, data), raw)
+				return fail(classifyUpstreamError(rawError, data), raw)
 			}
-			c.apply(event.Usage)
-			if event.Message != nil {
-				c.apply(event.Message.Usage)
-			}
-			if event.Response != nil {
-				c.apply(event.Response.Usage)
-			}
-			done = event.Type == "message_stop" || event.Type == "response.completed" || event.Type == "response.incomplete"
+			hasContent = event.observe(&generated)
+			done = event.Type == "message_stop" || event.Type == "response.completed" || event.Type == "response.incomplete" || event.Type == "response.done" || event.Type == "response.cancelled" || event.Type == "response.canceled"
+		}
+		if done || tr != nil && event.Type == "message_delta" {
+			c = ri.settleCounts(reported.Totals(), &generated, true)
+		} else if tr != nil {
+			c = reported.Totals()
 		}
 		output := frame
 		if tr != nil {
@@ -330,7 +320,7 @@ func forwardStream(ri *reqInfo, proto string, resp *http.Response, start time.Ti
 				return fail(fmt.Errorf("upstream SSE preamble too large"), nil)
 			}
 			pending.Write(output)
-			if !done && !event.content() {
+			if !done && !hasContent {
 				continue
 			}
 			if timer != nil && !timer.Stop() {
@@ -341,15 +331,11 @@ func forwardStream(ri *reqInfo, proto string, resp *http.Response, start time.Ti
 			output = pending.Bytes()
 		}
 		if err = write(output); err != nil {
-			in, out := c.tokens(len(ri.body), written)
-			return in, out, err
-		}
-		if event.content() {
-			written += len(data)
+			c = ri.settleCounts(reported.Totals(), &generated, ri.committed)
+			return c.Input, c.Output, err
 		}
 		if done {
-			in, out := c.tokens(len(ri.body), written)
-			return in, out, nil
+			return c.Input, c.Output, nil
 		}
 	}
 }

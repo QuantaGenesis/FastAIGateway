@@ -419,3 +419,56 @@ func TestTiersRotateAndOrderedPoolFailsOver(t *testing.T) {
 		t.Fatal(logs)
 	}
 }
+
+func TestKeyPinRestrictsAttempts(t *testing.T) {
+	p := mkProvider(1, 2, 3)
+	s := mkSteps(p)
+	combo := &state.Combo{ID: 1, Strategy: "failover", MaxAttempts: 10, Steps: s}
+	// pin key 2: every attempt must use it, and rotating cursors must not
+	// leak another key even across many runs
+	for range 20 {
+		var got int64
+		logs, res, _ := Run(combo, &ReqCtx{KeyPin: 2}, NewStickyCache(), func(st *state.Step, k *state.Key) AttemptResult {
+			got = k.ID
+			return AttemptResult{OK: true, Status: 200}
+		})
+		if !res.OK || got != 2 {
+			t.Fatalf("key pin must force key 2, got %d (res %+v)", got, res)
+		}
+		if len(logs) != 1 || logs[0].KeyID != 2 {
+			t.Fatalf("unexpected attempt log %+v", logs)
+		}
+	}
+}
+
+func TestKeyPinSkipsStepsWithoutTheKey(t *testing.T) {
+	s := mkSteps(mkProvider(1), mkProvider(2))
+	combo := &state.Combo{ID: 1, Strategy: "failover", MaxAttempts: 3, Steps: s}
+	var picked *state.Step
+	_, res, _ := Run(combo, &ReqCtx{KeyPin: 2}, NewStickyCache(), func(st *state.Step, k *state.Key) AttemptResult {
+		picked = st
+		return AttemptResult{OK: true, Status: 200}
+	})
+	if !res.OK {
+		t.Fatalf("expected success via step 2, got %+v", res)
+	}
+	if picked == nil || picked.ID != 2 {
+		t.Fatalf("pin to key 2 must skip step 1, picked %+v", picked)
+	}
+}
+
+func TestKeyPinUnknownKeyExhausts(t *testing.T) {
+	s := mkSteps(mkProvider(1, 2))
+	combo := &state.Combo{ID: 1, Strategy: "failover", MaxAttempts: 3, Steps: s}
+	attempts := 0
+	_, res, exhausted := Run(combo, &ReqCtx{KeyPin: 99}, NewStickyCache(), func(st *state.Step, k *state.Key) AttemptResult {
+		attempts++
+		return AttemptResult{OK: true, Status: 200}
+	})
+	if !exhausted || attempts != 0 {
+		t.Fatalf("pin to a key outside every pool must exhaust without attempts, got %d attempts", attempts)
+	}
+	if res.Status != 503 {
+		t.Fatalf("expected 503 no available upstream, got %+v", res)
+	}
+}

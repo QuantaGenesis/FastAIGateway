@@ -122,12 +122,17 @@ func earliest(ps []*Proxy) *Proxy {
 	return best
 }
 
+func (p *Provider) EgressUnavailable() bool { return p.ProxyRequired && len(p.Proxies) == 0 }
+
 // PickClient returns the client for one upstream attempt and the proxy it
 // goes through (nil = direct). Members are taken by round-robin over the
 // configured pool order, skipping cooled members; a fully cooled pool
 // degrades to the member with the earliest expiry. The returned proxy is
 // what the caller reports breaker outcomes against.
 func (p *Provider) PickClient(nowMS int64) (*http.Client, *Proxy) {
+	if p.EgressUnavailable() {
+		return nil, nil
+	}
 	if len(p.Proxies) == 0 {
 		return p.Client, nil
 	}

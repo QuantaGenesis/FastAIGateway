@@ -20,6 +20,7 @@ import (
 	"fastgateway/internal/health"
 	"fastgateway/internal/route"
 	"fastgateway/internal/state"
+	"fastgateway/internal/tokens"
 	"fastgateway/internal/usage"
 )
 
@@ -99,23 +100,42 @@ func extractKey(r *http.Request) string {
 // ---- main chat/completions + messages handler ----
 
 type reqInfo struct {
-	g                    *Gateway
-	w                    http.ResponseWriter
-	r                    *http.Request
-	snap                 *state.Snapshot
-	ep                   *state.Endpoint
-	clientProto          string
-	body                 []byte
-	modelName            string
-	combo                *state.Combo
-	stream               bool
-	reserved             int64 // quota tokens reserved at admission
-	modelStart, modelEnd int
-	committed            bool
-	translated           []byte
-	translatedFields     routingFields
-	start                time.Time
-	attempts             int
+	g                              *Gateway
+	w                              http.ResponseWriter
+	r                              *http.Request
+	snap                           *state.Snapshot
+	ep                             *state.Endpoint
+	clientProto                    string
+	body                           []byte
+	modelName                      string
+	combo                          *state.Combo
+	stream                         bool
+	reserved                       int64 // quota tokens reserved at admission
+	modelStart, modelEnd           int
+	committed                      bool
+	upstreamModel                  string
+	upstreamBody                   []byte
+	metered                        tokens.Counts
+	attemptEstimated, anyEstimated bool
+	billedIn, billedOut            int64
+	translated                     []byte
+	translatedFields               routingFields
+	start                          time.Time
+	attempts                       int
+	debug                          *DebugCapture // non-nil only for in-process playground requests
+}
+
+// Use the declared size as an allocation hint only. Chunked or mismatched
+// bodies pass through the same byte limit. Cap the initial allocation.
+func readRequestBody(r *http.Request, limit int64) ([]byte, error) {
+	source := io.LimitReader(r.Body, limit+1)
+	if r.ContentLength < 8<<10 {
+		return io.ReadAll(source)
+	}
+	capacity := min(r.ContentLength, limit, 256<<10) + bytes.MinRead
+	buf := bytes.NewBuffer(make([]byte, 0, capacity))
+	_, err := buf.ReadFrom(source)
+	return buf.Bytes(), err
 }
 
 func (g *Gateway) handleChat(clientProto string) http.HandlerFunc {
@@ -157,7 +177,11 @@ func (g *Gateway) handleChat(clientProto string) http.HandlerFunc {
 		defer ep.Inflight.Add(-1)
 
 		// 3. body: read once, bounded
-		body, err := io.ReadAll(io.LimitReader(r.Body, g.BodyLimit+1))
+		if r.ContentLength > g.BodyLimit {
+			writeErr(w, clientProto, http.StatusRequestEntityTooLarge, "request too large")
+			return
+		}
+		body, err := readRequestBody(r, g.BodyLimit)
 		if err != nil {
 			writeErr(w, clientProto, http.StatusBadRequest, "failed to read body")
 			return
@@ -197,6 +221,11 @@ func (g *Gateway) handleChat(clientProto string) http.HandlerFunc {
 		defer cancel()
 		ri.r = r.WithContext(ctx)
 		rctx := &route.ReqCtx{SessionID: r.Header.Get("X-Session-ID"), EndKeyID: ep.ID, Context: ctx}
+		if dbg := debugFrom(ctx); dbg != nil {
+			ri.debug = dbg
+			rctx.KeyPin = dbg.KeyPin
+			dbg.ResolvedComboID = combo.ID
+		}
 		if reason := g.prepareCandidates(ri, rctx); reason != "" {
 			writeErr(w, clientProto, 400, reason)
 			return
@@ -232,7 +261,7 @@ func (g *Gateway) handleChat(clientProto string) http.HandlerFunc {
 		}
 		logs, res, exhausted := route.Run(combo, rctx, g.Sticky, exec)
 		ri.attempts = len(logs)
-		ep.TPM.Settle(est, res.Tokens)
+		ep.TPM.Settle(est, ri.billedIn+ri.billedOut)
 
 		if !res.OK && !ri.committed {
 			ep.QuotaUsed.Add(-ri.reserved)
@@ -246,8 +275,8 @@ func (g *Gateway) handleChat(clientProto string) http.HandlerFunc {
 			if ctx.Err() == context.DeadlineExceeded {
 				status = 504
 			}
-			g.pushUsage(ri, lastStep, 0, 0, true)
-			g.recent(ri, "", status, 0, 0, res.TTFBMS)
+			g.recordUsage(ri, lastStep, tokens.Counts{}, true, false)
+			g.recent(ri, "", status, ri.billedIn, ri.billedOut, res.TTFBMS)
 			if res.RetryAfterMS > 0 {
 				w.Header().Set("Retry-After", strconv.FormatInt((res.RetryAfterMS+999)/1000, 10))
 			}
@@ -281,45 +310,72 @@ func (g *Gateway) prepareCandidates(ri *reqInfo, rc *route.ReqCtx) string {
 	if ri.r.URL.Path == "/v1/embeddings" {
 		reason = "embeddings require an openai-protocol upstream"
 	}
-	hasNative, hasOther := false, false
-	for _, s := range ri.combo.Steps {
-		if s.Provider.Protocol == ri.clientProto {
+	var firstOther *state.Step
+	hasNative := false
+	for _, step := range ri.combo.Steps {
+		if step.Provider.Protocol == ri.clientProto {
 			hasNative = true
-			continue
+		} else if firstOther == nil {
+			firstOther = step
 		}
-		if !hasOther && !nativeOnly {
-			body, err := g.buildUpstreamBody(ri, s, s.Provider.Protocol)
-			if err != nil {
-				reason = err.Error()
-			} else {
-				ri.translated = body
-				ri.translatedFields, _ = parseRouting(body)
-			}
-		}
-		hasOther = true
 	}
-	if hasOther && len(ri.translated) == 0 {
+	if firstOther == nil {
+		return ""
+	}
+	if nativeOnly {
 		if !hasNative {
 			return reason
 		}
 		rc.Eligible = func(s *state.Step) bool { return s.Provider.Protocol == ri.clientProto }
+		return ""
+	}
+
+	// All foreign steps use the same protocol. Cache success and incompatibility
+	// so retries only patch the model name. A successful native step pays neither cost.
+	var translationErr error
+	prepare := func(s *state.Step) bool {
+		if s.Provider.Protocol == ri.clientProto {
+			return true
+		}
+		if ri.translated == nil && translationErr == nil {
+			ri.translated, translationErr = g.buildUpstreamBody(ri, s, s.Provider.Protocol)
+			if translationErr == nil {
+				ri.translatedFields, _ = parseRouting(ri.translated)
+			}
+		}
+		return translationErr == nil
+	}
+	if !hasNative {
+		if !prepare(firstOther) {
+			return translationErr.Error()
+		}
+	} else {
+		rc.Prepare = prepare
 	}
 	return ""
 }
 
-// pushUsage queues usage + health records for the aggregator. inTok/outTok
-// are the actual token counts when known.
-func (g *Gateway) pushUsage(ri *reqInfo, s *state.Step, inTok, outTok int64, isErr bool) {
-
+// Record retries under their actual model without counting another client request.
+func (g *Gateway) recordUsage(ri *reqInfo, s *state.Step, c tokens.Counts, isErr, tokensOnly bool) {
 	var cost float64
-	modelID := int64(0)
+	var modelID int64
 	if s != nil {
-		modelID = s.Model.ID
-		cost = (float64(inTok)*s.Model.InputPrice + float64(outTok)*s.Model.OutputPrice) / 1e6
+		m := s.Model
+		modelID = m.ID
+		read, write := c.CacheSplit()
+		readPrice, writePrice := m.InputPrice, m.InputPrice
+		if m.CacheReadPrice != nil {
+			readPrice = *m.CacheReadPrice
+		}
+		if m.CacheWritePrice != nil {
+			writePrice = *m.CacheWritePrice
+		}
+		cost = (float64(c.Input-read-write)*m.InputPrice + float64(read)*readPrice +
+			float64(write)*writePrice + float64(c.Output)*m.OutputPrice) / 1e6
 	}
 	g.Usage.Push(usage.Record{
 		EndpointID: ri.ep.ID, ComboID: ri.combo.ID, ModelID: modelID,
-		Err: isErr, InTokens: inTok, OutTokens: outTok, Cost: cost,
+		TokensOnly: tokensOnly, Err: isErr, InTokens: c.Input, OutTokens: c.Output, Cost: cost,
 	})
 }
 
@@ -337,7 +393,7 @@ func (g *Gateway) recent(ri *reqInfo, model string, status int, inTok, outTok in
 	}
 	g.Usage.AddRecent(usage.RecentEntry{
 		TimeMS: ri.start.UnixMilli(), Endpoint: ri.ep.Name, Model: model,
-		Status: status, Attempts: ri.attempts, InTokens: inTok, OutTokens: outTok,
+		Estimated: ri.anyEstimated, Status: status, Attempts: ri.attempts, InTokens: inTok, OutTokens: outTok,
 		TTFBMS: ttfb, Stream: ri.stream,
 	})
 }
@@ -348,6 +404,20 @@ func (g *Gateway) attempt(ri *reqInfo, step *state.Step, key *state.Key) route.A
 	res := g.upstreamCall(ri, step, key)
 	if ri.r.Context().Err() == nil {
 		g.pushHealth(key, step, res.OK, res.Status, res.RetryAfterMS, res.TTFBMS)
+	}
+	c := ri.metered
+	res.Tokens = c.Input + c.Output
+	ri.billedIn += c.Input
+	ri.billedOut += c.Output
+	ri.anyEstimated = ri.anyEstimated || ri.attemptEstimated
+	if res.OK || ri.committed {
+		ri.ep.QuotaUsed.Add(res.Tokens - ri.reserved)
+		ri.reserved = 0
+		g.recordUsage(ri, step, c, !res.OK, false)
+		g.recent(ri, step.Model.Name, res.Status, ri.billedIn, ri.billedOut, res.TTFBMS)
+	} else if res.Tokens > 0 {
+		ri.ep.QuotaUsed.Add(res.Tokens)
+		g.recordUsage(ri, step, c, false, true)
 	}
 	return res
 }
@@ -367,6 +437,8 @@ func (g *Gateway) upstreamCall(ri *reqInfo, step *state.Step, key *state.Key) ro
 	} else if f := ri.translatedFields; f.model != step.Model.Name {
 		upBody = patchModel(upBody, f.start, f.end, step.Model.Name)
 	}
+	ri.upstreamModel, ri.upstreamBody = step.Model.Name, upBody
+	ri.metered, ri.attemptEstimated = tokens.Counts{}, false
 	path := ri.r.URL.Path
 	if proto != ri.clientProto {
 		if proto == "anthropic" {
@@ -379,6 +451,17 @@ func (g *Gateway) upstreamCall(ri *reqInfo, step *state.Step, key *state.Key) ro
 	if proto == ri.clientProto && ri.r.URL.RawQuery != "" {
 		target += "?" + ri.r.URL.RawQuery
 	}
+	// playground capture: record the exact request this attempt sends
+	var dbgDone func(route.AttemptResult, []byte)
+	if ri.debug != nil {
+		ri.debug.Begin(p.Name, p.Protocol, step.Model.Name, key.ID, target, upBody)
+		dbgDone = func(res route.AttemptResult, raw []byte) {
+			if len(raw) > 0 {
+				ri.debug.CaptureResponse(raw)
+			}
+			ri.debug.Finish(res.Status, res.TTFBMS, time.Since(callStart).Milliseconds(), res.Err)
+		}
+	}
 	ctx, cancel := context.WithCancelCause(ri.r.Context())
 	defer cancel(nil)
 	var timer *time.Timer
@@ -388,7 +471,11 @@ func (g *Gateway) upstreamCall(ri *reqInfo, step *state.Step, key *state.Key) ro
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(upBody))
 	if err != nil {
-		return route.AttemptResult{OK: false, Status: 0, Err: "bad upstream url: " + err.Error()}
+		res := route.AttemptResult{OK: false, Status: 0, Err: "bad upstream url: " + err.Error()}
+		if dbgDone != nil {
+			dbgDone(res, nil)
+		}
+		return res
 	}
 	req.ContentLength = int64(len(upBody))
 	req.Header.Set("Content-Type", "application/json")
@@ -403,6 +490,13 @@ func (g *Gateway) upstreamCall(ri *reqInfo, step *state.Step, key *state.Key) ro
 	}
 	p.SetHeaders(req, key.Plaintext, headers)
 	client, px := p.PickClient(time.Now().UnixMilli())
+	if client == nil {
+		res := route.AttemptResult{Status: 503, Err: "configured proxy pool has no usable members"}
+		if dbgDone != nil {
+			dbgDone(res, nil)
+		}
+		return res
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		// Blame the proxy only for network-phase errors: a cancellation
@@ -412,9 +506,17 @@ func (g *Gateway) upstreamCall(ri *reqInfo, step *state.Step, key *state.Key) ro
 			px.Breaker.Fail(time.Now().UnixMilli())
 		}
 		if context.Cause(ctx) == context.DeadlineExceeded {
-			return route.AttemptResult{Status: 504, Err: "upstream deadline exceeded", ProviderFailure: true}
+			res := route.AttemptResult{Status: 504, Err: "upstream deadline exceeded", ProviderFailure: true}
+			if dbgDone != nil {
+				dbgDone(res, nil)
+			}
+			return res
 		}
-		return route.AttemptResult{ProviderFailure: true, OK: false, Status: 0, Err: "upstream connect error: " + err.Error(), TTFBMS: time.Since(callStart).Milliseconds()}
+		res := route.AttemptResult{ProviderFailure: true, OK: false, Status: 0, Err: "upstream connect error: " + err.Error(), TTFBMS: time.Since(callStart).Milliseconds()}
+		if dbgDone != nil {
+			dbgDone(res, nil)
+		}
+		return res
 	}
 	if px != nil {
 		px.Breaker.Success() // tunnel delivered response headers
@@ -423,19 +525,32 @@ func (g *Gateway) upstreamCall(ri *reqInfo, step *state.Step, key *state.Key) ro
 	res := route.AttemptResult{ProviderFailure: resp.StatusCode >= 500, Status: resp.StatusCode, RetryAfterMS: retryAfterMS(resp.Header.Get("Retry-After")), TTFBMS: time.Since(callStart).Milliseconds()}
 
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		return route.AttemptResult{Status: 502, Err: "unexpected upstream redirect"}
+		res := route.AttemptResult{Status: 502, Err: "unexpected upstream redirect"}
+		if dbgDone != nil {
+			dbgDone(res, nil)
+		}
+		return res
 	}
 	if resp.StatusCode >= 400 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, upstreamErrBodyLimit))
 		res.Err = fmtUpstreamErr(resp.StatusCode, msg)
-		if proto == ri.clientProto && json.Valid(msg) {
+		var envelope struct{ Usage *tokens.Report }
+		if json.Unmarshal(msg, &envelope) == nil {
+			ri.metered = envelope.Usage.Counts()
+			if proto == ri.clientProto {
+				res.NativeError = msg
+			}
+		} else if proto == ri.clientProto && json.Valid(msg) {
 			res.NativeError = msg
+		}
+		if dbgDone != nil {
+			dbgDone(res, msg)
 		}
 		return res
 	}
 
 	// success: forward
-	inTok, outTok, fwdErr := g.forward(ri, proto, resp, callStart, timer, &res)
+	_, _, fwdErr := g.forward(ri, proto, resp, callStart, timer, &res)
 	if fwdErr != nil {
 		res.OK = false
 		res.Err = fwdErr.Error()
@@ -444,7 +559,7 @@ func (g *Gateway) upstreamCall(ri *reqInfo, step *state.Step, key *state.Key) ro
 			res.Status = 504
 			res.ProviderFailure = true
 		}
-		var eventErr *streamFailure
+		var eventErr *upstreamFailure
 		if errors.As(fwdErr, &eventErr) {
 			res.Status = eventErr.status
 			res.ProviderFailure = eventErr.status >= 500
@@ -453,17 +568,12 @@ func (g *Gateway) upstreamCall(ri *reqInfo, step *state.Step, key *state.Key) ro
 			}
 		}
 		res.MidStream = ri.committed
-		if !ri.committed {
-			return res
-		}
 	} else {
 		res.OK = true
 	}
-	res.Tokens = inTok + outTok
-	ri.ep.QuotaUsed.Add(inTok + outTok - ri.reserved)
-	ri.reserved = 0
-	g.pushUsage(ri, step, inTok, outTok, !res.OK)
-	g.recent(ri, step.Model.Name, res.Status, inTok, outTok, res.TTFBMS)
+	if dbgDone != nil {
+		dbgDone(res, nil)
+	}
 	return res
 }
 

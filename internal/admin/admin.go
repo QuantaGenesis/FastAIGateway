@@ -24,6 +24,7 @@ import (
 
 	"fastgateway/internal/crypto"
 	"fastgateway/internal/egress"
+	"fastgateway/internal/proxy"
 	"fastgateway/internal/route"
 	"fastgateway/internal/state"
 	"fastgateway/internal/store"
@@ -31,11 +32,12 @@ import (
 )
 
 type Admin struct {
-	St     *store.Store
-	Mgr    *state.Manager
-	Usage  *usage.Aggregator
-	Cipher *crypto.Cipher
-	Sticky *route.StickyCache
+	St      *store.Store
+	Mgr     *state.Manager
+	Usage   *usage.Aggregator
+	Cipher  *crypto.Cipher
+	Sticky  *route.StickyCache
+	Gateway *proxy.Gateway // the running gateway; drives the playground
 
 	mu         sync.Mutex
 	sessions   map[string]time.Time
@@ -47,12 +49,16 @@ type failWindow struct {
 	start time.Time
 }
 
-func New(st *store.Store, mgr *state.Manager, u *usage.Aggregator, c *crypto.Cipher, sticky *route.StickyCache) *Admin {
-	return &Admin{
-		St: st, Mgr: mgr, Usage: u, Cipher: c, Sticky: sticky,
+func New(st *store.Store, mgr *state.Manager, u *usage.Aggregator, c *crypto.Cipher, gw *proxy.Gateway) *Admin {
+	a := &Admin{
+		St: st, Mgr: mgr, Usage: u, Cipher: c, Gateway: gw,
 		sessions:   map[string]time.Time{},
 		loginFails: map[string]*failWindow{},
 	}
+	if gw != nil {
+		a.Sticky = gw.Sticky
+	}
+	return a
 }
 
 // BootstrapPassword ensures an admin password hash exists. Returns the
@@ -165,6 +171,7 @@ func (a *Admin) Register(mux *http.ServeMux) {
 	auth("GET /admin/api/stats", a.handleStats)
 	auth("GET /admin/api/health", a.handleHealth)
 	auth("GET /admin/api/recent", a.handleRecent)
+	auth("POST /admin/api/playground/chat", a.handlePlaygroundChat)
 }
 
 // ---- helpers ----
@@ -641,6 +648,10 @@ func (a *Admin) handleCheckKey(w http.ResponseWriter, r *http.Request) {
 	// follow the provider's egress pool so the check exercises the same
 	// path the proxy hot path uses
 	checkClient, _ := p.PickClient(time.Now().UnixMilli())
+	if checkClient == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "configured proxy pool has no usable members"})
+		return
+	}
 	resp, err := checkClient.Do(req)
 	latencyMS := time.Since(start).Milliseconds()
 	type checkResult struct {
@@ -1209,6 +1220,10 @@ func (a *Admin) handleCreateModel(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "provider_id and name required"})
 		return
 	}
+	if m.CacheReadPrice != nil && *m.CacheReadPrice < 0 || m.CacheWritePrice != nil && *m.CacheWritePrice < 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "cache prices must be nonnegative"})
+		return
+	}
 	m.Enabled = true
 	if err := a.St.CreateModel(&m); err != nil {
 		errJSON(w, err)
@@ -1221,18 +1236,31 @@ func (a *Admin) handleCreateModel(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, m)
 }
 
+func decodeCachePrice(raw json.RawMessage, price **float64) bool {
+	return raw == nil || json.Unmarshal(raw, price) == nil && (*price == nil || **price >= 0)
+}
+
 func (a *Admin) handleUpdateModel(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r, "id")
 	if !ok {
 		http.Error(w, `{"error":"bad id"}`, http.StatusBadRequest)
 		return
 	}
-	var m store.Model
-	if !jsonBody(w, r, &m) {
+	var update struct {
+		store.Model
+		CacheRead  json.RawMessage `json:"cache_read_price"`
+		CacheWrite json.RawMessage `json:"cache_write_price"`
+	}
+	if !jsonBody(w, r, &update) {
 		return
 	}
+	m := &update.Model
 	m.ID = id
-	if err := a.St.UpdateModel(&m); err != nil {
+	if !decodeCachePrice(update.CacheRead, &m.CacheReadPrice) || !decodeCachePrice(update.CacheWrite, &m.CacheWritePrice) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "cache prices must be nonnegative numbers or null"})
+		return
+	}
+	if err := a.St.UpdateModelWithCachePrices(m, update.CacheRead != nil, update.CacheWrite != nil); err != nil {
 		errJSON(w, err)
 		return
 	}
@@ -1303,6 +1331,10 @@ func (a *Admin) handleFetchModels(w http.ResponseWriter, r *http.Request) {
 	p.SetHeaders(req, key.Plaintext, nil)
 	// follow the provider's egress pool (same path as the proxy hot path)
 	fetchClient, _ := p.PickClient(time.Now().UnixMilli())
+	if fetchClient == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "configured proxy pool has no usable members"})
+		return
+	}
 	resp, err := fetchClient.Do(req)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})

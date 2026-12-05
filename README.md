@@ -11,7 +11,9 @@ memory and ships with an admin UI in a single binary.
   proxies. Multiple proxies per provider rotate round-robin and fail over
   automatically; credentials are encrypted at rest. See `PROXY_DESIGN.md`.
 - **Admin** — discover models, manage encrypted keys and client quotas, track
-  usage, and copy ready-to-run cURL, Python, and Node.js requests.
+  usage, copy ready-to-run cURL, Python, and Node.js requests, and test any
+  combo end-to-end in a chat **Playground** that shows the raw upstream
+  request, raw output, and latency per attempt.
 
 ## Quick start
 
@@ -28,6 +30,19 @@ If you set `listen` in `config.yaml`, use that port.
 1. Add a provider and its API keys, then fetch or add models.
 2. Create a combo and set the model name clients will request.
 3. Create a client key under **API Keys** and use **Request examples** to copy a request.
+
+### Token usage and prices
+
+The gateway uses upstream usage for quota, rate limits and cost. If a provider
+omits a counter, recent requests show **estimated usage**. Text estimates use
+an embedded tokenizer for recognized OpenAI models and a byte estimate for
+other models or long tails. OpenAI and Anthropic clients receive the same
+billable totals on translated routes. A retry counts as one client request
+and includes the usage reported by each upstream attempt.
+
+Set prices per million tokens on the provider's model list. Each model can
+have separate input, output, cache read and cache write rates. Empty cache
+rates inherit the input price. An explicit zero makes that cache operation free.
 
 ### Routing providers through proxies
 

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"fastgateway/internal/tokens"
 )
 
 type StreamTranslator interface {
@@ -12,27 +14,55 @@ type StreamTranslator interface {
 	Finish() []byte
 	Err() error
 }
+
+// The gateway supplies one settled usage view for the client and the ledger.
+func NewStream(upstream, model string, counts *tokens.Counts) StreamTranslator {
+	if upstream == "anthropic" {
+		t := NewAnthToOAI(model)
+		t.shared = counts
+		return t
+	}
+	t := NewOAIToAnth(model)
+	t.shared = counts
+	return t
+}
+
+type streamUsage struct {
+	local  tokens.Accumulator
+	counts tokens.Counts
+	shared *tokens.Counts
+}
+
+func (s *streamUsage) observe(report *tokens.Report) *tokens.Counts {
+	if s.shared != nil {
+		return s.shared
+	}
+	s.local.Apply(report)
+	s.counts = s.local.Totals()
+	return &s.counts
+}
+
 type AnthToOAI struct {
 	publicModel, id string
 	created         int64
-	inTok, outTok   int
-	tools           map[int]int
-	err             error
+	streamUsage
+	tools map[int]int
+	err   error
 }
 
 func NewAnthToOAI(model string) *AnthToOAI {
 	return &AnthToOAI{publicModel: model, created: time.Now().Unix(), tools: map[int]int{}}
 }
 func (t *AnthToOAI) Err() error        { return t.err }
-func (t *AnthToOAI) InputTokens() int  { return t.inTok }
-func (t *AnthToOAI) OutputTokens() int { return t.outTok }
+func (t *AnthToOAI) InputTokens() int  { return int(t.observe(nil).Input) }
+func (t *AnthToOAI) OutputTokens() int { return int(t.observe(nil).Output) }
 func (t *AnthToOAI) Feed(data []byte) []byte {
 	var ev struct {
 		Type    string
 		Index   int
 		Message struct {
 			ID    string
-			Usage AnthUsage
+			Usage *tokens.Report
 		}
 		ContentBlock block `json:"content_block"`
 		Delta        struct {
@@ -40,7 +70,7 @@ func (t *AnthToOAI) Feed(data []byte) []byte {
 			PartialJSON string `json:"partial_json"`
 			StopReason  string `json:"stop_reason"`
 		}
-		Usage AnthUsage
+		Usage *tokens.Report
 	}
 	if err := json.Unmarshal(data, &ev); err != nil {
 		t.err = err
@@ -48,11 +78,11 @@ func (t *AnthToOAI) Feed(data []byte) []byte {
 	}
 	delta := obj{}
 	var reason any
-	var usage *OAIUsage
+	var usage any
 	switch ev.Type {
 	case "message_start":
 		t.id = ev.Message.ID
-		t.inTok = ev.Message.Usage.input()
+		t.observe(ev.Message.Usage)
 		delta["role"] = "assistant"
 	case "content_block_start":
 		b := ev.ContentBlock
@@ -87,8 +117,8 @@ func (t *AnthToOAI) Feed(data []byte) []byte {
 		}
 	case "message_delta":
 		reason = anthStopToOAI(ev.Delta.StopReason)
-		t.outTok = ev.Usage.OutputTokens
-		usage = &OAIUsage{t.inTok, t.outTok, t.inTok + t.outTok}
+		c := t.observe(ev.Usage)
+		usage = openAIUsage(c)
 	default:
 		return nil
 	}
@@ -116,9 +146,9 @@ type OAIToAnth struct {
 	blockIndex        int
 	tools             []*streamTool
 	pendingBytes      int
-	usage             OAIUsage
-	out               []byte
-	err               error
+	streamUsage
+	out []byte
+	err error
 }
 
 func NewOAIToAnth(model string) *OAIToAnth { return &OAIToAnth{model: model} }
@@ -151,7 +181,7 @@ func (t *OAIToAnth) Feed(data []byte) []byte {
 	t.out = t.out[:0]
 	var ch struct {
 		ID      string
-		Usage   *OAIUsage
+		Usage   *tokens.Report
 		Choices []struct {
 			Index int
 			Delta struct {
@@ -166,13 +196,11 @@ func (t *OAIToAnth) Feed(data []byte) []byte {
 		t.err = err
 		return nil
 	}
-	if ch.Usage != nil {
-		t.usage = *ch.Usage
-	}
+	counts := t.observe(ch.Usage)
 	if !t.started {
 		t.started = true
 		t.id = ch.ID
-		t.emit("message_start", obj{"message": obj{"id": ch.ID, "type": "message", "role": "assistant", "model": t.model, "content": []any{}, "stop_reason": nil, "stop_sequence": nil, "usage": AnthUsage{InputTokens: t.usage.PromptTokens}}})
+		t.emit("message_start", obj{"message": obj{"id": ch.ID, "type": "message", "role": "assistant", "model": t.model, "content": []any{}, "stop_reason": nil, "stop_sequence": nil, "usage": anthropicUsage(counts)}})
 	}
 	for _, c := range ch.Choices {
 		if c.Index != 0 {
@@ -227,6 +255,7 @@ func (t *OAIToAnth) Feed(data []byte) []byte {
 	return t.out
 }
 func (t *OAIToAnth) Finish() []byte {
+	counts := t.observe(nil)
 	t.out = t.out[:0]
 	if !t.started || t.reason == "" {
 		t.err = fmt.Errorf("incomplete OpenAI completion")
@@ -244,7 +273,7 @@ func (t *OAIToAnth) Finish() []byte {
 		t.args(tool.arguments.String())
 		t.closeBlock()
 	}
-	t.emit("message_delta", obj{"delta": obj{"stop_reason": t.reason, "stop_sequence": nil}, "usage": AnthUsage{InputTokens: t.usage.PromptTokens, OutputTokens: t.usage.CompletionTokens}})
+	t.emit("message_delta", obj{"delta": obj{"stop_reason": t.reason, "stop_sequence": nil}, "usage": anthropicUsage(counts)})
 	t.emit("message_stop", obj{})
 	return t.out
 }

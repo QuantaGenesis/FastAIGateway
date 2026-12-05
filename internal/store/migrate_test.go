@@ -27,7 +27,7 @@ func TestV2ConfigDefaultsAndReopen(t *testing.T) {
 	if err = s.CreateEndpointKey(&legacy); err != nil {
 		t.Fatal(err)
 	}
-	for _, q := range []string{"ALTER TABLE endpoint_keys DROP COLUMN key_encrypted", "ALTER TABLE providers DROP COLUMN max_inflight", "ALTER TABLE providers DROP COLUMN proxy_ids", "ALTER TABLE proxies DROP COLUMN skip_tls_verify", "ALTER TABLE combo_steps DROP COLUMN key_policy", "ALTER TABLE combo_steps DROP COLUMN tier"} {
+	for _, q := range []string{"ALTER TABLE models DROP COLUMN cache_read_price", "ALTER TABLE models DROP COLUMN cache_write_price", "ALTER TABLE endpoint_keys DROP COLUMN key_encrypted", "ALTER TABLE providers DROP COLUMN max_inflight", "ALTER TABLE providers DROP COLUMN proxy_ids", "ALTER TABLE proxies DROP COLUMN skip_tls_verify", "ALTER TABLE combo_steps DROP COLUMN key_policy", "ALTER TABLE combo_steps DROP COLUMN tier"} {
 		if _, err = s.db.Exec(q); err != nil {
 			t.Fatal(err)
 		}
@@ -38,6 +38,10 @@ func TestV2ConfigDefaultsAndReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
+	old, err := s.ListProviderModels(p.ID)
+	if err != nil || len(old) != 1 || old[0].CacheReadPrice != nil || old[0].CacheWritePrice != nil {
+		t.Fatalf("migrated cache prices: %+v, %v", old, err)
+	}
 	// proxy registry survives reopen and round-trips secrets; the
 	// skip_tls_verify column is re-added by migration with its default
 	px := Proxy{Name: "egress", Scheme: "socks5", Host: "127.0.0.1:1080", URLEncrypted: []byte("socks5://127.0.0.1:1080"), Enabled: true}

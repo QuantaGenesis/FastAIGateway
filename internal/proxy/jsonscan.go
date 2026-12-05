@@ -1,17 +1,27 @@
 package proxy
 
-import "encoding/json"
+import (
+	"bytes"
+	"encoding/json"
+)
 
 func stringEnd(body []byte, i int) (int, bool) {
+	// IndexByte uses the optimized byte search on long plain-text prompts.
 	for i++; i < len(body); i++ {
-		switch body[i] {
-		case '\\':
-			i++
-		case '"':
+		n := bytes.IndexByte(body[i:], '"')
+		if n < 0 {
+			break
+		}
+		i += n
+		start := i
+		for start > 0 && body[start-1] == '\\' {
+			start--
+		}
+		if (i-start)%2 == 0 {
 			return i + 1, true
 		}
 	}
-	return i, false
+	return len(body), false
 }
 
 func scanString(body []byte, i int) (string, int, bool) {

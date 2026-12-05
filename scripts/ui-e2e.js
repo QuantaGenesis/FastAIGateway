@@ -44,7 +44,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   await page.waitForSelector(".shell", { timeout: 5000 });
   await page.waitForFunction(() => document.querySelector(".topbar-title h1")?.textContent === "Dashboard", { timeout: 5000 });
   check("login → dashboard", true);
-  check("sidebar has 4 nav items", (await page.$$(".nav-item")).length === 4);
+  check("sidebar has 6 nav items", (await page.$$(".nav-item")).length === 6);
   await sleep(700);
   await page.screenshot({ path: "/tmp/uitest/02-dashboard.png", fullPage: true });
 
@@ -136,6 +136,31 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   }, secret.slice(0, 8));
   await page.waitForFunction(() => [...document.querySelectorAll(".table-panel button")].some((b) => b.textContent.trim() === "Copied"));
   check("copy returns the full original key after reload", await page.evaluate(() => navigator.clipboard.readText()) === secret);
+
+  // 8b. playground → selectors, default message, one real chat round trip
+  await page.goto(BASE + "/admin#/playground", { waitUntil: "domcontentloaded" });
+  await page.waitForSelector(".pg-grid select", { timeout: 5000 });
+  const pgMsg = await page.$eval(".pg-grid textarea", (el) => el.value);
+  check("playground message defaults to Hello", pgMsg === "Hello", pgMsg);
+  const pgReady = await page.evaluate(() => {
+    const selects = [...document.querySelectorAll(".pg-grid select")];
+    return selects.length === 3 && selects.every((s) => s.selectedOptions[0] && !s.selectedOptions[0].textContent.includes("No "));
+  });
+  if (pgReady) {
+    await page.evaluate(() => {
+      [...document.querySelectorAll("button")].find((b) => b.textContent.trim() === "Send").click();
+    });
+    await page.waitForSelector(".pg-lat .badge", { timeout: 15000 });
+    const pgRes = await page.evaluate(() => ({
+      status: document.querySelector(".pg-lat .badge")?.textContent || "",
+      rawBlocks: document.querySelectorAll("pre.example-code").length,
+    }));
+    check("playground round trip renders raw request/output",
+      /^HTTP \d{3}$/.test(pgRes.status) && pgRes.rawBlocks >= 3, JSON.stringify(pgRes));
+    await page.screenshot({ path: "/tmp/uitest/10-playground.png", fullPage: true });
+  } else {
+    console.log("SKIP  playground send (needs a combo and an API key in the DB)");
+  }
 
   // 9. auth guard: log out server-side, reload → boot must land on login
   await page.evaluate(() => fetch("/admin/api/logout", { method: "POST" }));

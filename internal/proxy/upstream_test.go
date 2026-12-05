@@ -109,9 +109,9 @@ func TestStreamingFailoverCommitBoundary(t *testing.T) {
 			var reserve atomic.Int64
 			primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "text/event-stream")
-				io.WriteString(w, "data: {\"id\":\"primary\",\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\r\n\r\n")
+				io.WriteString(w, "data: {\"id\":\"primary\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"tool_calls\":null}}]}\r\n\r\n")
 				if afterContent {
-					io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\r\n\r\n")
+					io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{}},{\"index\":1,\"delta\":{\"content\":\"partial\"}}]}\r\n\r\n")
 				}
 				w.(http.Flusher).Flush()
 				if !afterContent {

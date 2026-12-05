@@ -368,7 +368,7 @@
                 ...shown.map((r) => h("tr", null,
                   h("td", { class: "muted small mono" }, new Date(r.time_ms).toLocaleTimeString()),
                   h("td", { style: { fontWeight: "500" } }, r.endpoint),
-                  h("td", { class: "mono" }, r.model),
+                  h("td", { class: "mono" }, r.model, r.estimated && h("span", { class: "muted small", title: "The upstream omitted one or more token counts" }, " · estimated usage")),
                   h("td", { class: "num" }, FG.badge(String(r.status), r.status > 0 && r.status < 400 ? "success" : r.status === 429 ? "warning" : "error", false)),
                   h("td", { class: "num mono" }, r.attempts),
                   h("td", { class: "num mono" }, FG.fmt(r.input_tokens)),
@@ -1065,37 +1065,46 @@
           table.append(h("tr", null,
             h("th", null, "Model ID"),
             h("th", { class: "num" }, "$ / 1M in"), h("th", { class: "num" }, "$ / 1M out"),
+            h("th", { class: "num" }, "$ / 1M cache read"), h("th", { class: "num" }, "$ / 1M cache write"),
             h("th", null, "Source"), h("th", { style: { textAlign: "right" } }, "Actions")));
           const q = filter.trim().toLowerCase();
           const shown = q ? models.filter((m) => m.name.toLowerCase().includes(q)) : models;
           if (!shown.length) {
-            table.append(h("tr", null, h("td", { colspan: "5" },
+            table.append(h("tr", null, h("td", { colspan: "7" },
               models.length
                 ? FG.empty(null, "No matching models", `No models match "${filter}".`)
                 : FG.empty("📦", "No models for this provider", "Fetch the list from the provider, or add one manually."))));
             return;
           }
           for (const m of shown) {
-            const inPrice = h("input", { class: "input compact mono", style: { width: "86px", textAlign: "right" }, type: "number", step: "0.01", min: "0", value: m.input_price });
-            const outPrice = h("input", { class: "input compact mono", style: { width: "86px", textAlign: "right" }, type: "number", step: "0.01", min: "0", value: m.output_price });
+            const priceInput = (value, label, optional = false) => h("input", {
+              class: "input compact mono", style: { width: "86px", textAlign: "right" },
+              type: "number", step: "any", min: "0", value, "aria-label": label + " price for " + m.name,
+              placeholder: optional ? "Input rate" : null,
+            });
+            const inPrice = priceInput(m.input_price, "Input");
+            const outPrice = priceInput(m.output_price, "Output");
+            const readPrice = priceInput(m.cache_read_price, "Cache read", true);
+            const writePrice = priceInput(m.cache_write_price, "Cache write", true);
+            const fields = [inPrice, outPrice, readPrice, writePrice];
             const savePrice = async () => {
-              const body = { ...m, input_price: parseFloat(inPrice.value) || 0, output_price: parseFloat(outPrice.value) || 0 };
+              if (!fields.every((el) => el.reportValidity())) return;
+              const body = { ...m, input_price: inPrice.valueAsNumber || 0, output_price: outPrice.valueAsNumber || 0,
+                cache_read_price: readPrice.value === "" ? null : readPrice.valueAsNumber,
+                cache_write_price: writePrice.value === "" ? null : writePrice.valueAsNumber };
               delete body.created_at;
               try {
                 await api.put("/models/" + m.id, body);
-                m.input_price = body.input_price;
-                m.output_price = body.output_price;
+                Object.assign(m, body);
                 FG.toast("Price saved for " + m.name, "success");
               } catch (ex) {
                 FG.toast("Save failed: " + ex.message, "error");
               }
             };
-            inPrice.addEventListener("change", savePrice);
-            outPrice.addEventListener("change", savePrice);
+            fields.forEach((el) => el.addEventListener("change", savePrice));
             table.append(h("tr", null,
               h("td", { class: "mono", style: { fontWeight: "600" } }, m.name),
-              h("td", { class: "num" }, inPrice),
-              h("td", { class: "num" }, outPrice),
+              ...fields.map((el) => h("td", { class: "num" }, el)),
               h("td", null, FG.badge(m.source, m.source === "fetched" ? "info" : "", false)),
               h("td", { style: { textAlign: "right" } },
                 h("button", {
@@ -2265,6 +2274,259 @@
         toolbar,
         bar,
         panel);
+      await load();
+      if (gen !== FG.renderGen) return;
+    },
+  };
+
+  /* ================= PLAYGROUND ================= */
+  FG.pages.playground = {
+    title: "Playground",
+    sub: "Send a real chat request through the gateway: pick a combo, an upstream key to pin, and the API key to test with. Raw traffic and latency are shown per attempt.",
+    async render(content) {
+      const gen = FG.renderGen;
+      let combos = [], providers = [], endpointKeys = [];
+      let busy = false;
+      let lastResult = null;
+
+      const comboSel = h("select", { class: "select" });
+      const provSel = h("select", { class: "select" });
+      const keySel = h("select", { class: "select" });
+      const msgIn = h("textarea", { class: "textarea mono", style: { minHeight: "92px" }, value: "Hello" });
+      const sendBtn = h("button", { class: "btn primary", type: "button", onclick: () => send() }, FG.icons.play(), " Send");
+      const errEl = FG.formError();
+      const latEl = h("div", { class: "pg-lat" });
+      const resultEl = h("div");
+
+      const enabledCombos = () => (combos || []).filter((c) => c.enabled);
+      const enabledKeys = () => (endpointKeys || []).filter((k) => k.enabled);
+
+      // every provider key some step of this combo can actually use
+      const comboKeyPool = (combo) => {
+        const out = [];
+        const seen = new Set();
+        for (const st of (combo && combo.steps) || []) {
+          const pv = providers.find((x) => x.provider.id === st.provider_id);
+          if (!pv) continue;
+          const pool = (st.key_ids || []).length ? st.key_ids : (pv.keys || []).map((k) => k.id);
+          for (const kid of pool) {
+            if (seen.has(kid)) continue;
+            seen.add(kid);
+            const k = (pv.keys || []).find((x) => x.id === kid);
+            if (k) out.push({ id: kid, provider: pv.provider.name, key: k });
+          }
+        }
+        return out;
+      };
+
+      const syncProviderKeys = () => {
+        const combo = enabledCombos().find((c) => String(c.id) === comboSel.value);
+        provSel.replaceChildren(h("option", { value: "0" }, "Auto — combo routing picks"));
+        for (const item of comboKeyPool(combo)) {
+          let label = item.provider + " · " + (item.key.name || "#" + item.id);
+          if (item.key.cooldown_remain_ms > 0) label += " (cooling)";
+          else if (item.key.status !== "active") label += " (" + item.key.status + ")";
+          provSel.append(h("option", { value: item.id }, label));
+        }
+      };
+
+      const load = async () => {
+        const [c, p, k] = await Promise.all([
+          api.get("/combos"), api.get("/providers"), api.get("/endpoint-keys")]);
+        if (gen !== FG.renderGen) return;
+        combos = c || [];
+        providers = p || [];
+        endpointKeys = k || [];
+        const ec = enabledCombos(), ek = enabledKeys();
+        comboSel.replaceChildren(...ec.map((combo) =>
+          h("option", { value: combo.id }, combo.name + " · serves " + combo.serves)));
+        if (!ec.length) comboSel.append(h("option", { value: "0" }, "No enabled combos — create one first"));
+        else comboSel.value = String(ec[0].id);
+        keySel.replaceChildren(...ek.map((x) =>
+          h("option", { value: x.id }, x.name + " · " + x.key_prefix + "…")));
+        if (!ek.length) keySel.append(h("option", { value: "0" }, "No enabled API keys — create one first"));
+        else keySel.value = String(ek[0].id);
+        syncProviderKeys();
+      };
+
+      const send = async () => {
+        if (busy) return;
+        errEl.hide();
+        const comboID = parseInt(comboSel.value) || 0;
+        const keyID = parseInt(keySel.value) || 0;
+        if (!comboID) { errEl.show("Select a combo."); return; }
+        if (!keyID) { errEl.show("Select an API key to test with."); return; }
+        busy = true;
+        FG.withSpinner(sendBtn, true, "Sending…");
+        try {
+          lastResult = await api.post("/playground/chat", {
+            combo_id: comboID,
+            endpoint_key_id: keyID,
+            provider_key_id: parseInt(provSel.value) || 0,
+            message: msgIn.value.trim(),
+          });
+          if (gen !== FG.renderGen) return;
+          renderResult();
+        } catch (ex) {
+          if (gen !== FG.renderGen) return;
+          errEl.show(ex.message);
+        } finally {
+          busy = false;
+          FG.withSpinner(sendBtn, false);
+        }
+      };
+
+      const pretty = (s) => {
+        try { return JSON.stringify(JSON.parse(s), null, 2); } catch (_) { return s; }
+      };
+      const fmtCooldown = (ms) => {
+        const s = Math.ceil(ms / 1000);
+        return s >= 60 ? Math.floor(s / 60) + "m " + String(s % 60).padStart(2, "0") + "s" : s + "s";
+      };
+      // why a pinned key is (not) usable right now; matches the server view
+      const keyStateText = (k) =>
+        k.cooldown_remain_ms > 0 ? "cooling " + fmtCooldown(k.cooldown_remain_ms)
+        : k.status !== "active" ? k.status
+        : k.rate_limited ? "rate-limited"
+        : !k.in_pool ? "not in this combo's key pools"
+        : "active";
+      const codeBlock = (label, text) => h("div", null,
+        h("div", { class: "pg-block-head" }, h("span", { class: "small faint mono" }, label)),
+        h("pre", { class: "example-code pg-pre" }, pretty(text)));
+
+      // the playground speaks OpenAI chat to the gateway, so the client
+      // response is always an OpenAI envelope (or the gateway error form)
+      const replyOf = (r) => {
+        try {
+          const j = JSON.parse(r.response_body);
+          const c = j && j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content;
+          if (typeof c === "string") return c;
+          if (j && j.error && j.error.message) return j.error.message;
+        } catch (_) { /* non-JSON body */ }
+        return null;
+      };
+
+      const renderResult = () => {
+        const r = lastResult;
+        if (!r) return;
+        resultEl.replaceChildren();
+        latEl.replaceChildren();
+        const attempts = r.attempts || [];
+        const last = attempts.length ? attempts[attempts.length - 1] : null;
+        latEl.append(
+          FG.badge("HTTP " + r.status, r.status >= 200 && r.status < 400 ? "success" : "error", false),
+          h("span", { class: "chip accent" }, "gateway " + r.gateway_ms + " ms"),
+          last ? h("span", { class: "chip" }, "upstream first byte " + last.ttfb_ms + " ms") : null,
+          last ? h("span", { class: "chip" }, "upstream total " + last.total_ms + " ms") : null,
+          h("span", { class: "chip" }, attempts.length + " attempt" + (attempts.length === 1 ? "" : "s")));
+
+        const parts = [];
+        if (r.route_note) parts.push(h("div", { class: "error-text", style: { margin: "0" } }, r.route_note));
+
+        // selected provider key + pool state — rendered even when no attempt
+        // was made, which is the case when the key is cooling or disabled
+        const pool = r.pool || [];
+        const keyLine = h("div", { class: "pg-keyline" },
+          h("span", { class: "small muted" }, "Provider key"));
+        if (r.selected_key) {
+          const k = r.selected_key;
+          keyLine.append(
+            h("span", { class: "chip" }, (k.provider ? k.provider + " · " : "") + (k.name || "#" + k.id)),
+            FG.badge(keyStateText(k), k.available ? "success" : "warning"),
+            h("span", { class: "small faint" }, "pinned"));
+        } else if (last) {
+          keyLine.append(h("span", { class: "chip" },
+            "auto → " + (last.key_name || "#" + last.key_id) + (last.provider ? " · " + last.provider : "")));
+        } else {
+          keyLine.append(h("span", { class: "chip" }, "auto — no key was picked"));
+        }
+        if (pool.length) {
+          keyLine.append(h("div", { class: "pg-poolline mono" },
+            pool.map((s) =>
+              s.provider + "/" + s.model + ": " + s.keys_active + " active" +
+              (s.keys_cooling ? " · " + s.keys_cooling + " cooling" : "") +
+              (s.keys_rate_limited ? " · " + s.keys_rate_limited + " rate-limited" : "") +
+              (s.keys_disabled ? " · " + s.keys_disabled + " disabled" : "") +
+              (s.unavailable ? " · " + s.unavailable : "")).join("   ·   ")));
+        }
+        parts.push(keyLine);
+
+        // when nothing reached the provider, say why
+        if (!attempts.length) {
+          let why = "";
+          if (r.selected_key && !r.selected_key.available) {
+            why = "No request reached the provider — the selected key is " + keyStateText(r.selected_key) + ".";
+          } else if (pool.length && pool.every((s) => s.keys_active === 0)) {
+            why = "No request reached the provider — every key in the serving combo's pools is cooling, disabled, or rate-limited.";
+          } else if (pool.some((s) => s.unavailable)) {
+            why = "No request reached the provider — " + pool.map((s) => s.unavailable).filter(Boolean).join("; ") + ".";
+          }
+          if (why) parts.push(h("div", { class: "error-text", style: { margin: "10px 0 0" } }, why));
+        }
+
+        const reply = replyOf(r);
+        if (reply !== null) {
+          parts.push(h("div", { class: "pg-block-head" }, h("span", { class: "small faint mono" }, "Reply")));
+          parts.push(h("div", { class: "pg-reply" }, reply));
+        }
+
+        // per-attempt raw upstream traffic
+        for (let i = 0; i < attempts.length; i++) {
+          const a = attempts[i];
+          const head = h("div", { class: "pg-attempt-head" },
+            h("span", { class: "small mono", style: { fontWeight: "700" } }, "Attempt " + (i + 1)),
+            h("span", { class: "small", style: { fontWeight: "600" } }, a.provider),
+            FG.protocolChip(a.protocol),
+            h("span", { class: "mono small muted" }, a.model),
+            h("span", { class: "small muted mono" }, "key #" + a.key_id + (a.key_name ? " " + a.key_name : "")),
+            FG.badge(String(a.status), a.status >= 200 && a.status < 400 ? "success" : a.status === 0 ? "" : "error", false),
+            a.ttfb_ms > 0 || a.total_ms > 0 ? h("span", { class: "small faint mono" }, a.ttfb_ms + " / " + a.total_ms + " ms") : null);
+          const body = [
+            codeBlock("Raw request — POST " + a.url, a.request_body),
+            a.response_body ? codeBlock("Raw output" + (a.truncated ? " (capped at 64 KB)" : ""), a.response_body) : null,
+            a.err ? h("div", { class: "error-text", style: { margin: "8px 12px" } }, a.err) : null,
+          ];
+          parts.push(h("div", { class: "pg-attempt" }, head, ...body));
+        }
+
+        if (attempts.length > 1) {
+          parts.push(h("p", { class: "small muted", style: { margin: "10px 0 0" } },
+            "The combo failed over: " + attempts.length + " upstream attempts were made."));
+        }
+
+        // the gateway-level exchange (what a client app sends and receives)
+        parts.push(h("div", { class: "pg-attempt" },
+          h("div", { class: "pg-attempt-head" },
+            h("span", { class: "small mono", style: { fontWeight: "700" } }, "Gateway exchange"),
+            h("span", { class: "small muted" }, "POST /v1/chat/completions · " + (r.endpoint_key_name || "API key")),
+            h("span", { class: "small faint mono" }, "resolved via " + (r.resolved_combo || "?"))),
+          codeBlock("Request the gateway received (Authorization header redacted server-side)", r.client_request),
+          codeBlock("Response the gateway returned" + (r.content_type ? " · " + r.content_type : ""), r.response_body)));
+
+        resultEl.append(...parts);
+      };
+
+      comboSel.addEventListener("change", syncProviderKeys);
+
+      content.append(
+        h("div", { class: "page-head" },
+          h("div", null, h("h1", null, "Playground"), h("p", null, FG.pages.playground.sub))),
+        h("div", { class: "pg-grid" },
+          h("div", { class: "card", style: { padding: "16px" } },
+            h("div", { class: "card-title", style: { marginBottom: "4px" } }, h("h3", null, "Chat")),
+            FG.field("Combo", comboSel, "The route to exercise. The request asks for the combo's served model."),
+            FG.field("Provider key", provSel, "Pin one upstream key for a deterministic test, or let the combo strategy pick."),
+            FG.field("API key", keySel, "The client key the request authenticates with — limits, quota and allowlist all apply."),
+            FG.field("Message", msgIn, "Sent as one user message. Empty defaults to \"Hello\"."),
+            errEl,
+            h("div", { class: "form-row", style: { marginBottom: "8px" } }, sendBtn),
+            h("div", { class: "hint" },
+              "Real request: it consumes provider quota, counts toward the API key's limits, and appears in usage stats.")),
+          h("div", { class: "card", style: { padding: "16px" } },
+            h("div", { class: "card-title" }, h("h3", null, "Round trip"), h("div", { class: "side" }, latEl)),
+            resultEl)));
+      resultEl.append(FG.empty(null, "Nothing yet",
+        "Send a message to see the raw request, the raw output, and the latency to the provider."));
       await load();
       if (gen !== FG.renderGen) return;
     },

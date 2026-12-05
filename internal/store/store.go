@@ -119,6 +119,8 @@ func (s *Store) migrate() error {
 		return err
 	}
 	for _, col := range []struct{ table, name, definition string }{
+		{"models", "cache_read_price", "REAL CHECK(cache_read_price >= 0)"},
+		{"models", "cache_write_price", "REAL CHECK(cache_write_price >= 0)"},
 		{"providers", "max_inflight", "INTEGER NOT NULL DEFAULT 0"},
 		{"providers", "proxy_ids", "TEXT NOT NULL DEFAULT '[]'"},
 		{"proxies", "skip_tls_verify", "INTEGER NOT NULL DEFAULT 0"},
@@ -479,15 +481,17 @@ type ProviderKey struct {
 // Model is a provider catalog entry: the name the PROVIDER expects. The
 // client-visible name lives on combos.serves.
 type Model struct {
-	ID            int64   `json:"id"`
-	ProviderID    int64   `json:"provider_id"`
-	Name          string  `json:"name"`
-	Enabled       bool    `json:"enabled"`
-	Source        string  `json:"source"`
-	InputPrice    float64 `json:"input_price"`
-	OutputPrice   float64 `json:"output_price"`
-	ContextWindow int     `json:"context_window"`
-	CreatedAt     int64   `json:"created_at"`
+	ID              int64    `json:"id"`
+	ProviderID      int64    `json:"provider_id"`
+	Name            string   `json:"name"`
+	Enabled         bool     `json:"enabled"`
+	Source          string   `json:"source"`
+	InputPrice      float64  `json:"input_price"`
+	OutputPrice     float64  `json:"output_price"`
+	CacheReadPrice  *float64 `json:"cache_read_price"`
+	CacheWritePrice *float64 `json:"cache_write_price"`
+	ContextWindow   int      `json:"context_window"`
+	CreatedAt       int64    `json:"created_at"`
 }
 
 type Combo struct {

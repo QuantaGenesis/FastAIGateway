@@ -13,6 +13,7 @@ type Record struct {
 	EndpointID int64
 	ComboID    int64
 	ModelID    int64
+	TokensOnly bool // reported usage from an attempt retried before delivery
 	Err        bool
 	InTokens   int64
 	OutTokens  int64
@@ -30,6 +31,7 @@ type RecentEntry struct {
 	OutTokens int64  `json:"output_tokens"`
 	TTFBMS    int64  `json:"ttfb_ms"`
 	Stream    bool   `json:"stream"`
+	Estimated bool   `json:"estimated,omitempty"`
 }
 
 type Aggregator struct {
@@ -115,7 +117,9 @@ func (a *Aggregator) Push(r Record) {
 		b = &bucketAgg{}
 		m[k] = b
 	}
-	b.requests++
+	if !r.TokensOnly {
+		b.requests++
+	}
 	if r.Err {
 		b.errors++
 	}

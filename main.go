@@ -97,7 +97,7 @@ func main() {
 		EpMaxInflight:     int64(cfg.EpMaxInflight),
 	}
 
-	adminAPI := admin.New(st, mgr, agg, cipher, gw.Sticky)
+	adminAPI := admin.New(st, mgr, agg, cipher, gw)
 	if gen, err := adminAPI.BootstrapPassword(cfg.AdminPass); err != nil {
 		fatal("admin password: %v", err)
 	} else if gen != "" {

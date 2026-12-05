@@ -332,25 +332,18 @@ func (s *Store) DeleteProxiesByIDs(ids []int64) (int64, error) {
 
 // ---- models (provider catalog) ----
 
+const modelColumns = `id,provider_id,name,enabled,source,input_price,output_price,cache_read_price,cache_write_price,context_window,created_at`
+
 func (s *Store) ListModels() ([]Model, error) {
-	rows, err := s.db.Query(`SELECT id,provider_id,name,enabled,source,input_price,output_price,context_window,created_at FROM models ORDER BY provider_id,name`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []Model{}
-	for rows.Next() {
-		var m Model
-		if err := rows.Scan(&m.ID, &m.ProviderID, &m.Name, &m.Enabled, &m.Source, &m.InputPrice, &m.OutputPrice, &m.ContextWindow, &m.CreatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, m)
-	}
-	return out, rows.Err()
+	return s.listModels(" ORDER BY provider_id,name")
 }
 
 func (s *Store) ListProviderModels(providerID int64) ([]Model, error) {
-	rows, err := s.db.Query(`SELECT id,provider_id,name,enabled,source,input_price,output_price,context_window,created_at FROM models WHERE provider_id=? ORDER BY name`, providerID)
+	return s.listModels(" WHERE provider_id=? ORDER BY name", providerID)
+}
+
+func (s *Store) listModels(filter string, args ...any) ([]Model, error) {
+	rows, err := s.db.Query("SELECT "+modelColumns+" FROM models"+filter, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -358,7 +351,7 @@ func (s *Store) ListProviderModels(providerID int64) ([]Model, error) {
 	out := []Model{}
 	for rows.Next() {
 		var m Model
-		if err := rows.Scan(&m.ID, &m.ProviderID, &m.Name, &m.Enabled, &m.Source, &m.InputPrice, &m.OutputPrice, &m.ContextWindow, &m.CreatedAt); err != nil {
+		if err := rows.Scan(&m.ID, &m.ProviderID, &m.Name, &m.Enabled, &m.Source, &m.InputPrice, &m.OutputPrice, &m.CacheReadPrice, &m.CacheWritePrice, &m.ContextWindow, &m.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, m)
@@ -370,9 +363,9 @@ func (s *Store) CreateModel(m *Model) error {
 	if m.Source == "" {
 		m.Source = "manual"
 	}
-	res, err := s.db.Exec(`INSERT INTO models(provider_id,name,enabled,source,input_price,output_price,context_window,created_at)
-		VALUES(?,?,?,?,?,?,?,?)`,
-		m.ProviderID, m.Name, m.Enabled, m.Source, m.InputPrice, m.OutputPrice, m.ContextWindow, now())
+	res, err := s.db.Exec(`INSERT INTO models(provider_id,name,enabled,source,input_price,output_price,cache_read_price,cache_write_price,context_window,created_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?)`,
+		m.ProviderID, m.Name, m.Enabled, m.Source, m.InputPrice, m.OutputPrice, m.CacheReadPrice, m.CacheWritePrice, m.ContextWindow, now())
 	if err != nil {
 		return err
 	}
@@ -413,17 +406,24 @@ func (s *Store) UpsertFetchedModels(ms []Model) (int, error) {
 	return created, err
 }
 
+// UpdateModel replaces the catalog entry, including both optional cache prices.
 func (s *Store) UpdateModel(m *Model) error {
-	res, err := s.db.Exec(`UPDATE models SET provider_id=?,name=?,enabled=?,input_price=?,output_price=?,context_window=? WHERE id=?`,
-		m.ProviderID, m.Name, m.Enabled, m.InputPrice, m.OutputPrice, m.ContextWindow, m.ID)
-	if err != nil {
-		return err
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
+	return s.UpdateModelWithCachePrices(m, true, true)
+}
+
+// Older admin clients omit the cache fields. Preserve those columns atomically
+// while allowing an explicit null to restore the input rate.
+func (s *Store) UpdateModelWithCachePrices(m *Model, setRead, setWrite bool) error {
+	err := s.db.QueryRow(`UPDATE models SET provider_id=?,name=?,enabled=?,input_price=?,output_price=?,context_window=?,
+        cache_read_price=CASE WHEN ? THEN ? ELSE cache_read_price END,
+        cache_write_price=CASE WHEN ? THEN ? ELSE cache_write_price END WHERE id=?
+        RETURNING cache_read_price,cache_write_price`,
+		m.ProviderID, m.Name, m.Enabled, m.InputPrice, m.OutputPrice, m.ContextWindow,
+		setRead, m.CacheReadPrice, setWrite, m.CacheWritePrice, m.ID).Scan(&m.CacheReadPrice, &m.CacheWritePrice)
+	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
-	return nil
+	return err
 }
 
 func (s *Store) DeleteModel(id int64) error {

@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"fastgateway/internal/tokens"
 )
 
 type raw = json.RawMessage
@@ -36,13 +38,29 @@ type AnthUsage struct {
 	CacheWrite   int `json:"cache_creation_input_tokens,omitempty"`
 }
 
-func (u AnthUsage) input() int { return u.InputTokens + u.CacheRead + u.CacheWrite }
-
 type OAIUsage struct {
-	PromptTokens     int `json:"prompt_tokens"`
-	CompletionTokens int `json:"completion_tokens"`
-	TotalTokens      int `json:"total_tokens"`
+	PromptTokens     int            `json:"prompt_tokens"`
+	CompletionTokens int            `json:"completion_tokens"`
+	TotalTokens      int            `json:"total_tokens"`
+	PromptDetails    *promptDetails `json:"prompt_tokens_details,omitempty"`
 }
+type promptDetails struct {
+	Cached int64 `json:"cached_tokens"`
+}
+
+func openAIUsage(c *tokens.Counts) OAIUsage {
+	u := OAIUsage{PromptTokens: int(c.Input), CompletionTokens: int(c.Output), TotalTokens: int(c.Input + c.Output)}
+	if read, _ := c.CacheSplit(); read > 0 {
+		u.PromptDetails = &promptDetails{Cached: read}
+	}
+	return u
+}
+
+func anthropicUsage(c *tokens.Counts) AnthUsage {
+	read, write := c.CacheSplit()
+	return AnthUsage{InputTokens: int(c.Input - read - write), OutputTokens: int(c.Output), CacheRead: int(read), CacheWrite: int(write)}
+}
+
 type function struct {
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
@@ -456,13 +474,24 @@ func AnthReqToOAI(body []byte, model string) ([]byte, error) {
 	return json.Marshal(out)
 }
 
+// Response uses the same finalized totals as the gateway's usage record.
+func Response(body []byte, proto, model string, counts tokens.Counts) ([]byte, error) {
+	if proto == "anthropic" {
+		return anthRespToOAI(body, model, &counts)
+	}
+	return oaiRespToAnth(body, model, &counts)
+}
+
 func AnthRespToOAI(body []byte, model string) ([]byte, error) {
+	return anthRespToOAI(body, model, nil)
+}
+func anthRespToOAI(body []byte, model string, counts *tokens.Counts) ([]byte, error) {
 	var r struct {
 		ID         string
 		Type       string
 		Content    []block
 		StopReason string `json:"stop_reason"`
-		Usage      AnthUsage
+		Usage      *tokens.Report
 	}
 	if err := json.Unmarshal(body, &r); err != nil {
 		return nil, err
@@ -489,17 +518,26 @@ func AnthRespToOAI(body []byte, model string) ([]byte, error) {
 	if text.Len() > 0 || len(msg.Calls) == 0 {
 		msg.Content = mustJSON(text.String())
 	}
-	in, out := r.Usage.input(), r.Usage.OutputTokens
-	return json.Marshal(obj{"id": r.ID, "object": "chat.completion", "created": time.Now().Unix(), "model": model, "choices": []obj{{"index": 0, "message": msg, "finish_reason": anthStopToOAI(r.StopReason)}}, "usage": OAIUsage{in, out, in + out}})
+	if counts == nil {
+		c := r.Usage.Counts()
+		counts = &c
+	}
+	return json.Marshal(obj{"id": r.ID, "object": "chat.completion", "created": time.Now().Unix(), "model": model, "choices": []obj{{"index": 0, "message": msg, "finish_reason": anthStopToOAI(r.StopReason)}}, "usage": openAIUsage(counts)})
 }
 func OAIRespToAnth(body []byte, model string) ([]byte, error) {
+	return oaiRespToAnth(body, model, nil)
+}
+func oaiRespToAnth(body []byte, model string, counts *tokens.Counts) ([]byte, error) {
 	var r struct {
 		ID      string
 		Choices []struct {
-			Message      oaiMessage
+			Message struct {
+				oaiMessage
+				Refusal string
+			}
 			FinishReason string `json:"finish_reason"`
 		}
-		Usage OAIUsage
+		Usage *tokens.Report
 	}
 	if err := json.Unmarshal(body, &r); err != nil {
 		return nil, err
@@ -512,6 +550,9 @@ func OAIRespToAnth(body []byte, model string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if ch.Message.Refusal != "" {
+		bs = append(bs, block{Type: "text", Text: ch.Message.Refusal})
+	}
 	for _, c := range ch.Message.Calls {
 		b, err := useBlock(c)
 		if err != nil {
@@ -522,7 +563,11 @@ func OAIRespToAnth(body []byte, model string) ([]byte, error) {
 	if bs == nil {
 		bs = []block{}
 	}
-	return json.Marshal(obj{"id": r.ID, "type": "message", "role": "assistant", "model": model, "content": bs, "stop_reason": oaiStopToAnth(ch.FinishReason), "stop_sequence": nil, "usage": AnthUsage{InputTokens: r.Usage.PromptTokens, OutputTokens: r.Usage.CompletionTokens}})
+	if counts == nil {
+		c := r.Usage.Counts()
+		counts = &c
+	}
+	return json.Marshal(obj{"id": r.ID, "type": "message", "role": "assistant", "model": model, "content": bs, "stop_reason": oaiStopToAnth(ch.FinishReason), "stop_sequence": nil, "usage": anthropicUsage(counts)})
 }
 func anthStopToOAI(s string) string {
 	switch s {

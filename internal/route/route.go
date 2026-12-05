@@ -20,9 +20,16 @@ type ReqCtx struct {
 	TokenEstimate int64
 	SessionID     string // X-Session-ID header value; "" if absent
 	Eligible      func(*state.Step) bool
+	Prepare       func(*state.Step) bool // lazy protocol check, before consuming key limits
 	Context       context.Context
 	Preview       bool
 	EndKeyID      int64 // endpoint key id; sticky fallback when no session
+	KeyPin        int64 // when non-zero, restrict attempts to this provider key (admin playground)
+}
+
+// pinsTo reports whether key id is usable under the request's key pin.
+func (r *ReqCtx) pinsTo(id int64) bool {
+	return r == nil || r.KeyPin == 0 || r.KeyPin == id
 }
 
 // Order returns the initial step ordering for a combo. steps arrive sorted
@@ -364,7 +371,7 @@ func Run(combo *state.Combo, rctx *ReqCtx, sticky *StickyCache, exec Executor) (
 			return logs, AttemptResult{Status: 504, Err: rctx.Context.Err().Error()}, true
 		}
 		nowMS := time.Now().UnixMilli()
-		step := nextStep(plan, exclStep, exclKey, exclPair, nowMS)
+		step := nextStep(plan, exclStep, exclKey, exclPair, nowMS, rctx.KeyPin)
 		if step == nil {
 			break
 		}
@@ -373,8 +380,13 @@ func Run(combo *state.Combo, rctx *ReqCtx, sticky *StickyCache, exec Executor) (
 			exclStep[step] = true
 			continue
 		}
+		if rctx.Prepare != nil && !rctx.Prepare(step) {
+			step.Provider.Runtime.Release(probe, false, false, nowMS)
+			exclStep[step] = true
+			continue
+		}
 		key := step.PickKey(func(id int64) bool {
-			return exclKey[id] || exclPair[[2]int64{step.ID, id}]
+			return exclKey[id] || exclPair[[2]int64{step.ID, id}] || !rctx.pinsTo(id)
 		}, nowMS, rctx.TokenEstimate)
 		if key == nil {
 			step.Provider.Runtime.Release(probe, false, false, nowMS)
@@ -424,13 +436,13 @@ func Run(combo *state.Combo, rctx *ReqCtx, sticky *StickyCache, exec Executor) (
 
 // nextStep picks the first step from the plan that has a usable key.
 func nextStep(plan []*state.Step, exclStep map[*state.Step]bool,
-	exclKey map[int64]bool, exclPair map[[2]int64]bool, nowMS int64) *state.Step {
+	exclKey map[int64]bool, exclPair map[[2]int64]bool, nowMS int64, pin int64) *state.Step {
 	for _, s := range plan {
-		if exclStep[s] {
+		if exclStep[s] || s.Provider.EgressUnavailable() {
 			continue
 		}
 		if s.HasKey(func(id int64) bool {
-			return exclKey[id] || exclPair[[2]int64{s.ID, id}]
+			return exclKey[id] || exclPair[[2]int64{s.ID, id}] || (pin != 0 && pin != id)
 		}, nowMS) {
 			return s
 		}

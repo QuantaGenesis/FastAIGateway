@@ -8,6 +8,7 @@
     { route: "#/proxies", label: "Proxies", icon: "proxies" },
     { route: "#/combos", label: "Combos", icon: "combos" },
     { route: "#/keys", label: "API Keys", icon: "keys" },
+    { route: "#/playground", label: "Playground", icon: "play" },
   ];
 
   const routes = [
@@ -18,6 +19,7 @@
     { pattern: /^#\/proxies$/, page: "proxies" },
     { pattern: /^#\/combos$/, page: "combos" },
     { pattern: /^#\/keys$/, page: "keys" },
+    { pattern: /^#\/playground$/, page: "playground" },
   ];
 
   let currentContent = null;
