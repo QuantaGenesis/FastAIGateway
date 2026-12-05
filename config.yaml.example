@@ -1,0 +1,9 @@
+listen: :8989
+db_path: fastgateway.db
+# master_key: <base64 32 bytes>  # or set FASTGATEWAY_MASTER_KEY; otherwise generated into master.key
+# admin_password: <change on first boot>  # or FASTGATEWAY_ADMIN_PASSWORD; generated+printed if unset
+# body_limit_mb: 16
+# max_inflight: 2000
+# endpoint_max_inflight: 256
+# usage_retention_days: 90
+# recent_log_size: 1000
