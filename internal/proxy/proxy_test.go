@@ -409,7 +409,7 @@ func TestKeyLevelFailover(t *testing.T) {
 	if resp.StatusCode != 200 {
 		t.Fatalf("expected retry with second key, got %d: %s", resp.StatusCode, body)
 	}
-	// the dead key must now be in cooldown (401 => 60m cooldown)
+	// The rejected key must be cooling when the retry completes.
 	snap := h.mgr.Load()
 	now := time.Now().UnixMilli()
 	var dead *state.Key
@@ -421,8 +421,8 @@ func TestKeyLevelFailover(t *testing.T) {
 	if dead == nil {
 		t.Fatal("dead key not in snapshot")
 	}
-	if !dead.Health.Cooled(now) {
-		t.Fatal("401 key must be in cooldown after failure")
+	if remaining := dead.Health.CooldownRemaining(now); remaining <= 0 || remaining > 30_000 {
+		t.Fatalf("first upstream 401 left %d ms of cooldown, want 1–30000", remaining)
 	}
 }
 

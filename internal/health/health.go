@@ -3,6 +3,7 @@ package health
 
 import (
 	"math"
+	"sync"
 	"sync/atomic"
 )
 
@@ -18,11 +19,11 @@ type Outcome struct {
 	RetryAfterMS int64
 }
 
-// KeyHealth is embedded (by pointer) in each state.Key; atomics only.
+// KeyHealth is shared by all attempts using a key. Routing reads the deadline lock-free.
 type KeyHealth struct {
 	CooldownUntilMS atomic.Int64 // unix ms
-	// consecutive auth failures double the auth cooldown each time
-	authFails atomic.Uint32
+	authMu          sync.Mutex   // orders auth failures and their deadlines with manual resets
+	authFails       atomic.Uint64
 	// process-lifetime attempt counters (read by the admin health view)
 	totalCalls  atomic.Int64
 	totalErrors atomic.Int64
@@ -48,13 +49,15 @@ func (k *KeyHealth) Cooldown(ms int64, nowMS int64) {
 }
 
 func (k *KeyHealth) Clear() {
+	k.authMu.Lock()
+	defer k.authMu.Unlock()
 	k.CooldownUntilMS.Store(0)
 	k.authFails.Store(0)
 }
 
 const (
-	authCooldown = 60 * 60_000
-	rateCooldown = 30_000
+	authCooldown int64 = 30_000
+	rateCooldown       = 30_000
 )
 
 // Apply mutates key health for one outcome. Concurrent requests share the same health state.
@@ -67,9 +70,15 @@ func (k *KeyHealth) Apply(o Outcome, nowMS int64) {
 	}
 	switch {
 	case o.Status == 401 || o.Status == 403:
-		n := k.authFails.Add(1)
-		d := int64(authCooldown) << min(n-1, 4) // 60m, 2h, 4h... capped
-		k.Cooldown(d, nowMS)
+		k.authMu.Lock()
+		doublings := k.authFails.Add(1) - 1
+		delay := math.MaxInt64 - nowMS
+		// Double until the deadline reaches the largest representable Unix millisecond.
+		if authCooldown <= delay>>doublings {
+			delay = authCooldown << doublings
+		}
+		k.Cooldown(delay, nowMS)
+		k.authMu.Unlock()
 	case o.Status == 429:
 		if o.RetryAfterMS > 0 {
 			k.Cooldown(o.RetryAfterMS, nowMS)

@@ -132,6 +132,7 @@ func (a *Admin) Register(mux *http.ServeMux) {
 	auth("DELETE /admin/api/providers/{id}", a.handleDeleteProvider)
 	auth("POST /admin/api/providers/{id}/keys", a.handleAddKeys)
 	auth("POST /admin/api/providers/{id}/keys/{kid}/check", a.handleCheckKey)
+	auth("POST /admin/api/providers/{id}/keys/{kid}/reset-cooldown", a.handleResetKeyCooldown)
 	auth("PUT /admin/api/providers/{id}/keys/{kid}", a.handleUpdateKey)
 	auth("DELETE /admin/api/providers/{id}/keys/{kid}", a.handleDeleteKey)
 	auth("POST /admin/api/providers/{id}/models/fetch", a.handleFetchModels)
@@ -583,34 +584,47 @@ func pathIDOrZero(r *http.Request) int64 {
 	return v
 }
 
+func (a *Admin) providerKey(w http.ResponseWriter, r *http.Request) (*state.Provider, *state.Key) {
+	pid, ok := pathID(r, "id")
+	if !ok {
+		http.Error(w, `{"error":"bad id"}`, http.StatusBadRequest)
+		return nil, nil
+	}
+	kid, ok := pathID(r, "kid")
+	if !ok {
+		http.Error(w, `{"error":"bad key id"}`, http.StatusBadRequest)
+		return nil, nil
+	}
+	snap := a.Mgr.Load()
+	if snap == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway not ready"})
+		return nil, nil
+	}
+	p := snap.Providers[pid]
+	k := snap.Keys[kid]
+	if p == nil || k == nil || k.ProviderID != pid {
+		errJSON(w, store.ErrNotFound)
+		return nil, nil
+	}
+	return p, k
+}
+
+func (a *Admin) handleResetKeyCooldown(w http.ResponseWriter, r *http.Request) {
+	_, k := a.providerKey(w, r)
+	if k == nil {
+		return
+	}
+	a.Mgr.ClearCooldown(k.ID)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
 // handleCheckKey verifies one provider key against its upstream with a
 // lightweight GET /v1/models call (the same auth-header rules as the proxy
 // path). The decrypted key never leaves the process; the admin only gets
 // the verdict. Purely diagnostic: no health/cooldown side effects.
 func (a *Admin) handleCheckKey(w http.ResponseWriter, r *http.Request) {
-	pid, ok := pathID(r, "id")
-	if !ok {
-		http.Error(w, `{"error":"bad id"}`, http.StatusBadRequest)
-		return
-	}
-	kid, ok := pathID(r, "kid")
-	if !ok {
-		http.Error(w, `{"error":"bad key id"}`, http.StatusBadRequest)
-		return
-	}
-	snap := a.Mgr.Load()
-	if snap == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "gateway not ready"})
-		return
-	}
-	p := snap.Providers[pid]
-	if p == nil {
-		errJSON(w, store.ErrNotFound)
-		return
-	}
-	k := snap.Keys[kid]
-	if k == nil || k.ProviderID != pid {
-		errJSON(w, store.ErrNotFound)
+	p, k := a.providerKey(w, r)
+	if k == nil {
 		return
 	}
 

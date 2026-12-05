@@ -794,15 +794,28 @@
             return;
           }
           for (const k of keys) {
-            let statusEl;
+            const statusCell = h("td");
             if (k.status === "disabled") {
-              statusEl = FG.badge("disabled", "");
-              if (k.disabled_reason) statusEl.title = k.disabled_reason;
+              const badge = FG.badge("disabled", "");
+              if (k.disabled_reason) badge.title = k.disabled_reason;
+              statusCell.append(badge);
             } else if (k.cooldown_remain_ms > 0) {
-              statusEl = FG.cooldownBadge();
-              statusEl.update(k.cooldown_remain_ms);
+              const badge = FG.cooldownBadge();
+              const reset = h("button", { class: "btn ghost sm", type: "button", onclick: async () => {
+                reset.disabled = true;
+                try {
+                  await api.post(`/providers/${p.id}/keys/${k.id}/reset-cooldown`);
+                  FG.toast("Cooldown reset", "success");
+                  await load();
+                } catch (ex) {
+                  reset.disabled = false;
+                  FG.toast("Failed to reset cooldown: " + ex.message, "error");
+                }
+              } }, "Reset cooldown");
+              statusCell.append(badge, " ", reset);
+              badge.update(k.cooldown_remain_ms, () => statusCell.replaceChildren(FG.badge("active", "success")));
             } else {
-              statusEl = FG.badge("active", "success");
+              statusCell.append(FG.badge("active", "success"));
             }
 
             const toggleBtn = h("button", {
@@ -853,7 +866,7 @@
             table.append(h("tr", null,
               h("td", null, keyChip("key #" + k.id)),
               h("td", { class: "muted" }, k.name || "—"),
-              h("td", null, statusEl),
+              statusCell,
               h("td", { class: "num mono" }, k.weight),
               h("td", { class: "num mono" }, k.rpm_limit || "∞"),
               h("td", { class: "num mono" }, k.tpm_limit || "∞"),

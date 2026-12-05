@@ -78,29 +78,34 @@ FG.h = (tag, props, ...children) => {
     h("span", { class: "badge " + (variant || "") },
       withDot !== false ? h("span", { class: "dot" }) : null, text);
 
+  customElements.define("fg-cooldown", class extends HTMLElement {
+    disconnectedCallback() { this.cleanup(); }
+  });
+
   FG.cooldownBadge = () => {
-    const b = h("span", { class: "badge cooldown hidden" });
+    const b = h("fg-cooldown", { class: "badge cooldown hidden" });
     let timer = null;
-    b.update = (remainMS) => {
+    b.update = (remainMS, onExpire) => {
       if (timer) { clearInterval(timer); timer = null; }
       if (remainMS > 0) {
         b.classList.remove("hidden");
         const end = Date.now() + remainMS;
         const tick = () => {
-          const s = Math.max(0, Math.round((end - Date.now()) / 1000));
+          const s = Math.max(0, Math.ceil((end - Date.now()) / 1000));
           if (s <= 0) {
             clearInterval(timer); timer = null;
             b.textContent = "";
             b.classList.add("hidden");
             b.remove();
+            if (onExpire) onExpire();
             return;
           }
           const m = Math.floor(s / 60);
           b.textContent = "";
           b.append(FG.icons.clock(), " cooling " + (m > 0 ? `${m}m ${String(s % 60).padStart(2, "0")}s` : `${s}s`));
         };
-        tick();
         timer = setInterval(tick, 1000);
+        tick();
       } else {
         b.textContent = "";
         b.classList.add("hidden");
