@@ -46,12 +46,13 @@ jobs:
               if [[ "$os" == windows ]]; then
                 binary+=".exe"
               fi
-              GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "$release_dir/$binary" .
+              GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags="-s -w -X=main.version=$GITHUB_REF_NAME" -o "$release_dir/$binary" .
             done
           done
 
+          cp deploy.sh "$release_dir/"
           cd "$release_dir"
-          sha256sum fastgateway-* > SHA256SUMS
+          sha256sum fastgateway-* deploy.sh > SHA256SUMS
 
       - name: Publish GitHub Release
         env:
@@ -59,4 +60,4 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           cd "$RUNNER_TEMP/fastgateway-release"
-          gh release create --verify-tag --generate-notes -- "$GITHUB_REF_NAME" fastgateway-* SHA256SUMS
+          gh release create --verify-tag --generate-notes -- "$GITHUB_REF_NAME" fastgateway-* SHA256SUMS deploy.sh

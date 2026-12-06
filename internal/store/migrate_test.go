@@ -1,7 +1,9 @@
 package store
 
 import (
+	"database/sql"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -32,12 +34,15 @@ func TestV2ConfigDefaultsAndReopen(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Released binaries created these older shapes without a version marker.
+	if _, err = s.db.Exec("PRAGMA user_version=0"); err != nil {
+		t.Fatal(err)
+	}
 	s.Close()
 	s, err = Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
 	old, err := s.ListProviderModels(p.ID)
 	if err != nil || len(old) != 1 || old[0].CacheReadPrice != nil || old[0].CacheWritePrice != nil {
 		t.Fatalf("migrated cache prices: %+v, %v", old, err)
@@ -96,11 +101,15 @@ func TestV2ConfigDefaultsAndReopen(t *testing.T) {
 		VALUES('legacy','socks5','127.0.0.1:1080',X'00',0,1,0)`); err != nil {
 		t.Fatal(err)
 	}
+	if _, err = s.db.Exec("PRAGMA user_version=0"); err != nil {
+		t.Fatal(err)
+	}
 	s.Close()
 	s, err = Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer s.Close()
 	pxs, err = s.ListProxies()
 	if err != nil || len(pxs) != 1 || pxs[0].Name != "legacy" || pxs[0].Scheme != "socks5" {
 		t.Fatalf("CHECK rebuild lost rows: %+v %v", pxs, err)
@@ -129,5 +138,82 @@ func TestV2ConfigDefaultsAndReopen(t *testing.T) {
 	cs, err = s.ListCombos()
 	if err != nil || cs[0].Steps[0].Tier != 2 || cs[0].Steps[0].KeyPolicy != "ordered" {
 		t.Fatalf("%+v %v", cs, err)
+	}
+}
+
+func TestMigrationRollbackAndFutureVersion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	// A legacy row with a broken FK fails validation after the schema changes.
+	if _, err := db.Exec(`CREATE TABLE legacy (provider INTEGER REFERENCES providers(id));
+		INSERT INTO legacy VALUES (17)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(path); err == nil || !strings.Contains(err.Error(), "foreign_key_check") {
+		t.Fatalf("expected integrity error, got %v", err)
+	}
+	var version, created int
+	if err := db.QueryRow(`SELECT user_version, EXISTS(SELECT 1 FROM sqlite_schema WHERE name='combos') FROM pragma_user_version`).Scan(&version, &created); err != nil || version != 0 || created != 0 {
+		t.Fatalf("failed migration persisted changes: version=%d combos=%d err=%v", version, created, err)
+	}
+	if _, err := db.Exec("DELETE FROM legacy"); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var foreignKeys int
+	if err := s.db.QueryRow("PRAGMA foreign_keys").Scan(&foreignKeys); err != nil || foreignKeys != 1 {
+		t.Fatalf("foreign_keys=%d after migration: %v", foreignKeys, err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != len(migrations) {
+		t.Fatalf("retry schema version=%d err=%v", version, err)
+	}
+	if _, err := db.Exec("PRAGMA user_version=9999"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(path); err == nil || !strings.Contains(err.Error(), "unsupported database schema version 9999") {
+		t.Fatalf("expected future version error, got %v", err)
+	}
+	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 9999 {
+		t.Fatalf("future schema version=%d err=%v", version, err)
+	}
+}
+
+func TestLegacyModelAliasKeepsComboStep(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "aliases.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_, err = db.Exec(`
+		CREATE TABLE providers (id INTEGER PRIMARY KEY);
+		INSERT INTO providers VALUES (1);
+		CREATE TABLE models (id INTEGER PRIMARY KEY, provider_id, public_name, upstream_name, enabled, source, input_price, output_price, context_window, created_at);
+		INSERT INTO models VALUES (10,1,'first','upstream',1,'manual',0,0,0,0), (11,1,'alias','upstream',1,'manual',0,0,0,0);
+		CREATE TABLE combinations (id INTEGER PRIMARY KEY, name, serves, strategy, max_attempts, timeout_ms, sticky_ttl_s, enabled, created_at);
+		INSERT INTO combinations VALUES (1,'combo','public','failover',3,1000,600,1,0);
+		CREATE TABLE combination_members (combination_id, model_id, position, weight);
+		INSERT INTO combination_members VALUES (1,11,0,2)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	combos, err := s.ListCombos()
+	if err != nil || len(combos) != 1 || len(combos[0].Steps) != 1 || combos[0].Steps[0].ModelID != 10 {
+		t.Fatalf("expected route to kept model: combos=%+v err=%v", combos, err)
 	}
 }

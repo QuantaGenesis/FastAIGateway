@@ -27,9 +27,17 @@ import (
 	"fastgateway/internal/usage"
 )
 
+// Set by the release workflow when linking tagged binaries.
+var version = "dev"
+
 func main() {
 	cfgPath := flag.String("config", "config.yaml", "path to config.yaml")
+	showVersion := flag.Bool("version", false, "print the release version and exit")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println(version)
+		return
+	}
 
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {

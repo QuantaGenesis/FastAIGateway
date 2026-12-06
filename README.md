@@ -17,6 +17,25 @@ memory and ships with an admin UI in a single binary.
 
 ## Quick start
 
+### Install on Linux
+
+Download and run the installer from the latest GitHub release.
+
+```sh
+curl -fL --retry 2 -o deploy.sh https://github.com/QuantaGenesis/FastAIGateway/releases/latest/download/deploy.sh &&
+  sh deploy.sh
+```
+
+On first install, choose Docker or a native background process, the bind address
+and port, and the admin password. With the defaults, open `http://127.0.0.1:8989/admin`.
+If you leave the password blank, find the generated password in `docker logs fastaigateway`
+or at the log path printed by the native installer.
+
+To upgrade, run `sh deploy.sh` again when a brief interruption is acceptable.
+The installer reuses your settings and migrates a copy of your SQLite data.
+
+### Run a binary or build from source
+
 Download a binary from GitHub **Releases** or build from source.
 
 ```sh
@@ -26,6 +45,8 @@ go build -o fastgateway .
 
 Open `http://localhost:8080/admin` using the password printed on first boot.
 If you set `listen` in `config.yaml`, use that port.
+
+### Configure the gateway
 
 1. Add a provider and its API keys, then fetch or add models.
 2. Create a combo and set the model name clients will request.
@@ -69,16 +90,3 @@ registry, and the same multi-select delete is available for client API keys.
 If the proxy intercepts TLS and re-presents the target with its own
 certificate (the `curl -k` case), enable **Skip TLS verification** on that
 proxy only.
-
-## Releases
-
-Push a tag on a commit containing the release workflow.
-
-```sh
-git tag -a v1.0.0 -m "Release v1.0.0"
-git push origin v1.0.0
-```
-
-GitHub Actions runs the tests and attaches Linux, macOS, and Windows binaries
-for AMD64 and ARM64, plus SHA-256 checksums. On Linux and macOS, use `chmod +x`
-on the downloaded binary before running it.

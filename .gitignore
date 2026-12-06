@@ -1,5 +1,8 @@
 # Local configuration and credentials
 /config.yaml
+/data/
+/data-restored/
+/backup-*.tgz
 master.key
 .env
 .env.*
@@ -15,8 +18,6 @@ master.key
 # Go binaries and test output
 /fastgateway
 /fastgateway.exe
-/stub-upstream
-/stub-upstream.exe
 *.test
 /coverage.out
 
