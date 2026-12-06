@@ -31,6 +31,11 @@ and port, and the admin password. With the defaults, open `http://127.0.0.1:8989
 If you leave the password blank, find the generated password in `docker logs fastaigateway`
 or at the log path printed by the native installer.
 
+When the installer finds `./fastgateway.db`, imports data from `FASTGATEWAY_DATA_DIR`,
+or adopts an existing container, sign in with the existing admin password. Upgrades
+also reuse those credentials. On a fresh install, setting `FASTGATEWAY_ADMIN_PASSWORD`
+supplies the password and skips the prompt.
+
 To upgrade, run `sh deploy.sh` again when a brief interruption is acceptable.
 The installer reuses your settings and migrates a copy of your SQLite data.
 

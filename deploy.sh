@@ -31,9 +31,9 @@ choose_mode() {
     default_mode=docker
     command -v docker >/dev/null || default_mode=native
     while :; do
-        answer 'Chạy bằng 1) Docker hay 2) trực tiếp (native)?' "$default_mode"
+        answer 'Deployment mode (1 = Docker, 2 = native)' "$default_mode"
         case "$reply" in 1|docker|Docker) mode=docker; return;; 2|native|direct) mode=native; return;; esac
-        echo "Chọn 1 hoặc 2." >&2
+        echo "Choose 1 or 2." >&2
     done
 }
 bind_address() (
@@ -73,24 +73,29 @@ configure_address() {
     default_bind=${FASTGATEWAY_BIND:-$bind}
     default_port=${FASTGATEWAY_PORT:-$port}
     while :; do
-        answer 'Địa chỉ IP hoặc tên interface' "$default_bind"
+        answer 'IP address or network interface name' "$default_bind"
         if bind=$(bind_address "$reply"); then break; fi
         [ "$reply" != "$default_bind" ] || die "Invalid bind address: $reply"
-        echo "Nhập địa chỉ IPv4, IPv6 hoặc tên interface trên máy chủ." >&2
+        echo "Enter an IPv4 address, an IPv6 address, or a network interface name on this host." >&2
     done
     while :; do
-        answer 'Cổng TCP' "$default_port"
+        answer 'TCP port' "$default_port"
         if port=$(printf '%s\n' "$reply" | awk '/^[0-9]+$/ && $0+0>=1 && $0+0<=65535 {print $0+0; ok=1} END {exit !ok}'); then break; fi
         [ "$reply" != "$default_port" ] || die "Invalid port: $reply"
-        echo "Cổng hợp lệ từ 1 đến 65535." >&2
+        echo "Enter a port number from 1 to 65535." >&2
     done
 }
 bootstrap_password=
 ask_password() {
+    if [ -n "${1:-}" ]; then
+        printf 'Importing from %s. Using the existing admin credentials.\n' "$1" >&2
+        return
+    fi
     if [ -n "${FASTGATEWAY_ADMIN_PASSWORD:-}" ]; then
+        echo "Using the admin password supplied by FASTGATEWAY_ADMIN_PASSWORD." >&2
         bootstrap_password=$FASTGATEWAY_ADMIN_PASSWORD
     else
-        printf 'Mật khẩu admin (Enter để gateway tự tạo): ' >&2
+        printf 'Admin password (press Enter to generate one): ' >&2
         if [ -t 0 ]; then
             tty_state=$(stty -g)
             trap 'stty "$tty_state"; exit 1' HUP INT TERM
@@ -280,7 +285,6 @@ deploy_native() {
     [ "$(uname -s)" = Linux ] || die "Direct installation requires Linux"
     command -v setsid >/dev/null || die "Direct installation requires setsid"
     case "$(uname -m)" in x86_64) arch=amd64;; aarch64|arm64) arch=arm64;; *) die "Unsupported CPU architecture";; esac
-    source_dir=
     source_db=
     if [ -n "$previous" ]; then
         version=$(cat "$previous/version")
@@ -296,17 +300,14 @@ deploy_native() {
     else
         bind=127.0.0.1; port=8989
         configure_address
-        source_dir=${FASTGATEWAY_DATA_DIR:-}
-        if [ -z "$source_dir" ] && [ -s ./fastgateway.db ]; then source_dir=$PWD; fi
         if [ -n "$source_dir" ]; then
             source_dir=$(cd "$source_dir" && pwd -P) || die "Missing data directory"
             case "${FASTGATEWAY_DB:-fastgateway.db}" in
                 /*) source_db=$FASTGATEWAY_DB;;
                 *) source_db="$source_dir/${FASTGATEWAY_DB:-fastgateway.db}";;
             esac
-        else
-            ask_password
         fi
+        ask_password "$source_dir"
     fi
     if [ -n "$source_db" ]; then [ -s "$source_db" ] || die "Missing source database: $source_db"; fi
 
@@ -382,6 +383,11 @@ case "$mode" in
     *) die "Unknown deployment mode: $mode" ;;
 esac
 previous=$(readlink "$home_dir/current" || :)
+if [ -n "$previous" ]; then
+    echo "Existing installation found. Using its saved admin credentials." >&2
+fi
+source_dir=${FASTGATEWAY_DATA_DIR:-}
+if [ -z "$source_dir" ] && [ -s ./fastgateway.db ]; then source_dir=$PWD; fi
 tag=${FASTGATEWAY_VERSION:-}
 if [ -z "$tag" ]; then
     redirect=$(curl -fsSI --retry 2 --connect-timeout 10 --max-time 45 -o /dev/null -w '%{redirect_url}' "$repo/releases/latest")
@@ -441,7 +447,7 @@ if [ -n "$old" ]; then
 fi
 if [ -z "$previous" ]; then
     configure_address
-    if [ -z "$old" ] && [ -z "${FASTGATEWAY_DATA_DIR:-}" ] && [ ! -s ./fastgateway.db ]; then ask_password; fi
+    if [ -n "$old" ]; then ask_password "container $old_name"; else ask_password "$source_dir"; fi
 fi
 
 # A local version-tagged image can be reused after verifying its provenance labels.
@@ -468,7 +474,6 @@ mkdir "$dir/data"
 printf '%s\n' "$old" > "$dir/old-id"
 printf '%s\n' "$trial" > "$dir/trial"
 printf '%s\n' "$tag" > "$dir/version"
-source_dir=${FASTGATEWAY_DATA_DIR:-}
 db=/app/fastgateway.db
 config=/app/config.yaml
 user=$(id -u):$(id -g)
@@ -534,7 +539,6 @@ elif [ -n "$previous" ]; then
     cp "$previous/gateway.env" "$dir/gateway.env"
     version=$(cat "$previous/version")
 else
-    if [ -z "$source_dir" ] && [ -s ./fastgateway.db ]; then source_dir=$PWD; fi
     if [ -z "$source_dir" ]; then
         user=$(docker run --rm --network none --mount "type=bind,src=$dir/data,dst=/app" --entrypoint stat "$image" -c %u:%g /app)
     fi
