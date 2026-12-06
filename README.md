@@ -27,8 +27,9 @@ curl -fL --retry 2 -o deploy.sh https://github.com/QuantaGenesis/FastAIGateway/r
 ```
 
 On first install, choose Docker or a native background process, the bind address
-and port, and the admin password. With the defaults, open `http://127.0.0.1:8989/admin`.
-If you leave the password blank, find the generated password in `docker logs fastaigateway`
+and port, then enter the admin password twice. Both entries are hidden.
+With the defaults, open `http://127.0.0.1:8989/admin`.
+If you press Enter at the first password prompt, find the generated password in `docker logs fastaigateway`
 or at the log path printed by the native installer.
 
 When the installer finds `./fastgateway.db`, imports data from `FASTGATEWAY_DATA_DIR`,
@@ -38,6 +39,38 @@ supplies the password and skips the prompt.
 
 To upgrade, run `sh deploy.sh` again when a brief interruption is acceptable.
 The installer reuses your settings and migrates a copy of your SQLite data.
+
+### Reset the admin password
+
+On the deployment host, run the following command as the user who installed the gateway.
+If you selected a custom installation with `FASTGATEWAY_HOME` or `FASTGATEWAY_CONTAINER`,
+use the same setting here.
+
+```sh
+sh deploy.sh passwd
+```
+
+Enter the new password once. The reset works even if you have forgotten the old password.
+It updates the admin credential in the active SQLite database while the gateway serves
+API traffic. API keys and the master key keep working. Sign in to the admin UI again.
+
+If your copy of `deploy.sh` predates this command, fetch the current installer and
+run the password action directly.
+
+```sh
+curl -fL --retry 2 -o deploy.sh https://github.com/QuantaGenesis/FastAIGateway/releases/latest/download/deploy.sh &&
+  sh deploy.sh passwd
+```
+
+For older gateways such as v1.0.5, the installer downloads a checksum-verified
+helper. The installed gateway stays on its current version. On these older gateways,
+sessions that were already signed in last until logout, expiry, or the next restart.
+Gateways with built-in password-change support invalidate old sessions immediately.
+
+If an imported service sets `admin_password` in its YAML or `FASTGATEWAY_ADMIN_PASSWORD`
+in its startup environment, clear that setting first so it cannot restore the old
+password on restart. A Docker container with a fixed password in its environment must
+be recreated during a maintenance window. A default installation needs no config file.
 
 ### Run a binary or build from source
 

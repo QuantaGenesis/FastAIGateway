@@ -2,10 +2,47 @@ package store
 
 import (
 	"database/sql"
+	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestPasswordChangeRequiresExistingAccountAndPreservesSchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy #1.db")
+	if err := ReplaceAdminPasswordHash(path, "new"); err == nil {
+		t.Fatal("changed password for a missing database")
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected database to remain absent, got %v", err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("CREATE TABLE admin(id INTEGER PRIMARY KEY, password_hash TEXT)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReplaceAdminPasswordHash(path, "new"); err == nil {
+		t.Fatal("changed password without an existing account")
+	}
+	if _, err := db.Exec("INSERT INTO admin VALUES(1, 'old')"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReplaceAdminPasswordHash(path, "new"); err != nil {
+		t.Fatal(err)
+	}
+	var hash string
+	var version int
+	if err := db.QueryRow("SELECT password_hash, user_version FROM admin, pragma_user_version WHERE id=1").Scan(&hash, &version); err != nil {
+		t.Fatal(err)
+	}
+	if hash != "new" || version != 0 {
+		t.Fatalf("got hash %q, schema version %d", hash, version)
+	}
+}
 
 func TestV2ConfigDefaultsAndReopen(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "v2.db")

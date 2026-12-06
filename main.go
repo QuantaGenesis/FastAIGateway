@@ -6,15 +6,19 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"syscall"
 	"time"
+
+	"golang.org/x/crypto/bcrypt"
 
 	"fastgateway/internal/admin"
 	"fastgateway/internal/adminui"
@@ -33,6 +37,7 @@ var version = "dev"
 func main() {
 	cfgPath := flag.String("config", "config.yaml", "path to config.yaml")
 	showVersion := flag.Bool("version", false, "print the release version and exit")
+	setPassword := flag.Bool("set-admin-password", false, "read a new admin password from stdin and update the existing database")
 	flag.Parse()
 	if *showVersion {
 		fmt.Println(version)
@@ -42,6 +47,29 @@ func main() {
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
 		fatal("config: %v", err)
+	}
+	if *setPassword {
+		if cfg.AdminPass != "" {
+			fatal("a startup password is set. Clear admin_password in %s and FASTGATEWAY_ADMIN_PASSWORD from the service configuration before using this command", *cfgPath)
+		}
+		// Allow one trailing newline for line-oriented input. Read one extra
+		// byte past the limit so overlong passwords cannot be truncated.
+		input, err := io.ReadAll(io.LimitReader(os.Stdin, 74))
+		if err != nil {
+			fatal("read password: %v", err)
+		}
+		password := bytes.TrimSuffix(input, []byte{'\n'})
+		if len(password) == 0 || len(password) > 72 || bytes.IndexByte(password, '\n') >= 0 {
+			fatal("expected a single password of 1 to 72 bytes on stdin")
+		}
+		hash, err := bcrypt.GenerateFromPassword(password, bcrypt.DefaultCost)
+		if err != nil {
+			fatal("hash password: %v", err)
+		}
+		if err := store.ReplaceAdminPasswordHash(cfg.DBPath, string(hash)); err != nil {
+			fatal("update admin password: %v", err)
+		}
+		return
 	}
 
 	st, err := store.Open(cfg.DBPath)

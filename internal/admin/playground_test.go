@@ -12,7 +12,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"fastgateway/internal/crypto"
 	"fastgateway/internal/proxy"
@@ -42,7 +41,7 @@ func newPlaygroundAdmin(t *testing.T) (*Admin, *store.Store, *http.ServeMux, *cr
 		BodyLimit: 1 << 20, MaxInflight: 100, EpMaxInflight: 100,
 	}
 	a := New(st, mgr, agg, cipher, gw)
-	a.sessions["admin-test"] = time.Now().Add(time.Minute)
+	authorizeTestSession(t, a)
 	mux := http.NewServeMux()
 	a.Register(mux)
 	return a, st, mux, cipher

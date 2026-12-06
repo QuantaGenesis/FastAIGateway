@@ -1,5 +1,6 @@
 #!/bin/sh
 # Standalone Linux installer. The active release records the deployment mode and address.
+set +x
 set -eu
 umask 077
 
@@ -8,10 +9,26 @@ name=${FASTGATEWAY_CONTAINER:-fastaigateway}
 case "$name" in ''|[!a-zA-Z0-9]*|*[!a-zA-Z0-9_.-]*) echo "Invalid container name" >&2; exit 2;; esac
 home_dir=${FASTGATEWAY_HOME:-${XDG_DATA_HOME:-"$HOME/.local/share"}/fastaigateway/$name}
 die() { echo "deploy: $*" >&2; exit 1; }
-wait_seconds=${FASTGATEWAY_WAIT_SECONDS:-180}
-case "$wait_seconds" in ''|*[!0-9]*|0) die "Expected positive FASTGATEWAY_WAIT_SECONDS";; esac
-[ "$#" -eq 0 ] || die "Usage: sh deploy.sh"
-for tool in curl flock; do command -v "$tool" >/dev/null || die "Missing $tool"; done
+usage() {
+    printf '%s\n' 'Usage: sh deploy.sh [passwd]' \
+        '  sh deploy.sh         Install or upgrade the gateway' \
+        '  sh deploy.sh passwd  Reset the admin password of this installation'
+}
+action=deploy
+case "$#:${1:-}" in
+    0:) ;;
+    1:passwd) action=passwd;;
+    1:-h|1:--help) usage; exit 0;;
+    *) usage >&2; exit 2;;
+esac
+command -v flock >/dev/null || die "Missing flock"
+if [ "$action" = passwd ]; then
+    [ -d "$home_dir" ] || die "No installation found at $home_dir"
+else
+    wait_seconds=${FASTGATEWAY_WAIT_SECONDS:-180}
+    case "$wait_seconds" in ''|*[!0-9]*|0) die "Expected positive FASTGATEWAY_WAIT_SECONDS";; esac
+    command -v curl >/dev/null || die "Missing curl"
+fi
 mkdir -p "$home_dir"
 home_dir=$(cd "$home_dir" && pwd -P)
 exec 9>"$home_dir/lock"
@@ -86,7 +103,59 @@ configure_address() {
     done
 }
 bootstrap_password=
+read_secret() {
+    if [ -t 0 ]; then
+        tty_state=$(stty -g) || die "Cannot read terminal settings"
+        trap 'stty "$tty_state"; printf "\n" >&2; exit 1' HUP INT TERM
+        stty -echo || die "Cannot hide password input"
+    fi
+    printf '%s: ' "$1" >&2
+    read_status=0
+    IFS= read -r secret || read_status=1
+    if [ -t 0 ]; then
+        stty "$tty_state" || die "Cannot restore terminal settings"
+        trap - HUP INT TERM
+    fi
+    printf '\n' >&2
+    return "$read_status"
+}
+prompt_password() {
+    prompt='New admin password'
+    if [ "$1" = install ]; then prompt='Admin password (press Enter to generate one)'; fi
+    first=true
+    while :; do
+        if ! read_secret "$prompt"; then
+            # Preserve unattended first installs with stdin redirected from /dev/null.
+            if [ "$1" = install ] && [ "$first" = true ] && [ ! -t 0 ] && [ -z "$secret" ]; then return; fi
+            die "Password entry cancelled"
+        fi
+        first=false
+        if [ -z "$secret" ]; then
+            if [ "$1" = install ]; then return; fi
+            echo "Enter a nonempty password." >&2
+            continue
+        fi
+        if [ "$(printf '%s' "$secret" | wc -c)" -gt 72 ]; then
+            echo "The admin password exceeds bcrypt's 72-byte limit. Try again." >&2
+            continue
+        fi
+        if [ "$1" = install ]; then
+            new_password=$secret
+            read_secret 'Confirm admin password' || die "Password confirmation cancelled"
+            if [ "$secret" != "$new_password" ]; then
+                unset secret new_password
+                echo "Passwords do not match. Try again." >&2
+                continue
+            fi
+            unset new_password
+        fi
+        bootstrap_password=$secret
+        unset secret
+        return
+    done
+}
 ask_password() {
+    echo "After installation, run sh deploy.sh passwd to reset the admin password." >&2
     if [ -n "${1:-}" ]; then
         printf 'Importing from %s. Using the existing admin credentials.\n' "$1" >&2
         return
@@ -94,19 +163,10 @@ ask_password() {
     if [ -n "${FASTGATEWAY_ADMIN_PASSWORD:-}" ]; then
         echo "Using the admin password supplied by FASTGATEWAY_ADMIN_PASSWORD." >&2
         bootstrap_password=$FASTGATEWAY_ADMIN_PASSWORD
+        [ "$(printf '%s' "$bootstrap_password" | wc -c)" -le 72 ] || die "The admin password exceeds bcrypt's 72-byte limit"
     else
-        printf 'Admin password (press Enter to generate one): ' >&2
-        if [ -t 0 ]; then
-            tty_state=$(stty -g)
-            trap 'stty "$tty_state"; exit 1' HUP INT TERM
-            stty -echo
-        fi
-        IFS= read -r bootstrap_password || bootstrap_password=
-        if [ -t 0 ]; then stty "$tty_state"; trap - HUP INT TERM; fi
-        printf '\n' >&2
+        prompt_password install
     fi
-    size=$(printf '%s' "$bootstrap_password" | wc -c)
-    [ "$size" -le 72 ] || die "The admin password exceeds bcrypt's 72-byte limit"
 }
 
 inspect() { docker container inspect --format "$2" "$1"; }
@@ -281,6 +341,84 @@ finish_native() {
 native_key_hash() {
     if [ -f "$1/master.key" ]; then sha256sum < "$1/master.key"; else echo external; fi
 }
+latest_tag() {
+    redirect=$(curl -fsSI --retry 2 --connect-timeout 10 --max-time 45 -o /dev/null -w '%{redirect_url}' "$repo/releases/latest") || return 1
+    case "$redirect" in "$repo/releases/tag/"*) printf '%s\n' "${redirect##*/}" | grep -Ex 'v[0-9]+\.[0-9]+\.[0-9]+';; *) return 1;; esac
+}
+download_linux_binary() (
+    cd "$1"
+    asset="fastgateway-linux-$2"; url="$repo/releases/download/$3"
+    curl -fsSL --retry 2 -o SHA256SUMS "$url/SHA256SUMS"
+    curl -fsSL --retry 2 -o "$asset" "$url/$asset"
+    awk -v f="$asset" '$2==f {print; n++} END {exit n!=1}' SHA256SUMS > selected
+    sha256sum -c selected
+    chmod 700 "$asset"; mv "$asset" fastgateway; rm selected SHA256SUMS
+)
+
+# Run just the password command under the deployment's OS identity and config.
+# A disposable Docker process can also open the volume of a stopped container.
+run_password_tool() (
+    if [ "$mode" = native ]; then
+        cd "$previous/data" || exit 1
+        FASTGATEWAY_ADMIN_PASSWORD='' FASTGATEWAY_DB="$previous/data/fastgateway.db" \
+            exec "${helper_dir:-$previous}/fastgateway" -config config.yaml "$@"
+    fi
+    set -- "$password_image" -config "$password_config" "$@"
+    if [ -n "$helper_dir" ]; then
+        set -- --mount "type=bind,src=$helper_dir/fastgateway,dst=/usr/local/bin/fastgateway,readonly" "$@"
+    fi
+    docker run --rm -i --network none --read-only --volumes-from "$container_id" \
+        --user "$password_user" --workdir /app --env-file "$previous/gateway.env" \
+        -e "FASTGATEWAY_DB=$password_db" --entrypoint /usr/local/bin/fastgateway "$@"
+)
+change_password() {
+    [ -z "$pending" ] || die "An interrupted deployment needs recovery. Run sh deploy.sh first."
+    [ -n "$previous" ] && [ -d "$previous/data" ] || die "No managed installation found at $home_dir"
+    mode=docker
+    if [ -f "$previous/mode" ]; then mode=$(cat "$previous/mode"); fi
+    helper_dir=
+    case "$mode" in
+        docker)
+            command -v docker >/dev/null || die "Missing docker"
+            container_id=$(inspect "$name" '{{.Id}}') || die "Cannot find the installed container $name"
+            [ "$(generation "$container_id")" = "$previous" ] || die "Container $name does not belong to this installation"
+            password_image=$(inspect "$container_id" '{{.Image}}')
+            password_config=$(cat "$previous/config"); password_db=$(cat "$previous/db"); password_user=$(cat "$previous/user")
+            if inspect "$container_id" '{{range .Config.Env}}{{println .}}{{end}}' | grep -q '^FASTGATEWAY_ADMIN_PASSWORD=.'; then
+                die "Remove the startup password from the container environment and recreate it before changing the password"
+            fi
+            ;;
+        native) ;;
+        *) die "Unknown deployment mode: $mode";;
+    esac
+    flags=$(run_password_tool -h </dev/null 2>&1) || die "Cannot run the installed gateway to check password support"
+    prompt_password change
+    if ! printf '%s\n' "$flags" | grep -Eq '^[[:space:]]*-set-admin-password([[:space:]]|$)'; then
+        # Older releases already read the hash on each login. Use the password
+        # command from a verified release without upgrading the running server.
+        echo "Fetching a password helper for this older gateway..." >&2
+        if [ "$mode" = docker ]; then
+            arch=$(docker image inspect --format '{{.Architecture}}' "$password_image")
+        else
+            arch=$(uname -m)
+        fi
+        case "$arch" in amd64|x86_64) arch=amd64;; arm64|aarch64) arch=arm64;; *) die "Unsupported CPU architecture: $arch";; esac
+        helper_tag=$(latest_tag) || die "Cannot resolve the latest gateway release"
+        helper_dir=$(mktemp -d "$home_dir/passwd.XXXXXXXX")
+        trap 'rm -rf "$helper_dir"' EXIT
+        trap 'exit 1' HUP INT TERM
+        download_linux_binary "$helper_dir" "$arch" "$helper_tag"
+        if [ "$mode" = docker ]; then chmod 755 "$helper_dir/fastgateway"; fi
+        flags=$(run_password_tool -h </dev/null 2>&1) || die "Cannot start the password helper"
+        printf '%s\n' "$flags" | grep -Eq '^[[:space:]]*-set-admin-password([[:space:]]|$)' || die "Release $helper_tag does not yet include the password command"
+    fi
+    printf '%s\n' "$bootstrap_password" | run_password_tool -set-admin-password
+    unset bootstrap_password
+    echo "Admin password reset. Sign in at /admin with the new password."
+    if [ -n "$helper_dir" ]; then
+        echo "On this older gateway, existing admin sessions remain valid until logout, expiry, or a gateway restart."
+    fi
+}
 deploy_native() {
     [ "$(uname -s)" = Linux ] || die "Direct installation requires Linux"
     command -v setsid >/dev/null || die "Direct installation requires setsid"
@@ -314,15 +452,7 @@ deploy_native() {
     mkdir -p "$home_dir/releases"
     dir=$(mktemp -d "$home_dir/releases/$tag.XXXXXXXX")
     mkdir "$dir/data"
-    asset="fastgateway-linux-$arch"; url="$repo/releases/download/$tag"
-    (
-        cd "$dir"
-        curl -fsSL --retry 2 -o SHA256SUMS "$url/SHA256SUMS"
-        curl -fsSL --retry 2 -o "$asset" "$url/$asset"
-        awk -v f="$asset" '$2==f {print; n++} END {exit n!=1}' SHA256SUMS > selected
-        sha256sum -c selected
-        chmod 700 "$asset"; mv "$asset" fastgateway; rm selected SHA256SUMS
-    )
+    download_linux_binary "$dir" "$arch" "$tag"
     printf '%s\n' native > "$dir/mode"
     printf '%s\n' "$tag" > "$dir/version"
     printf '%s\n' "$bind" > "$dir/bind"
@@ -365,6 +495,7 @@ deploy_native() {
 # Dispatch after reading the mode from the interrupted or active release.
 pending=$(readlink "$home_dir/pending" || :)
 previous=$(readlink "$home_dir/current" || :)
+if [ "$action" = passwd ]; then change_password; exit 0; fi
 saved=${pending:-$previous}
 if [ -n "$saved" ]; then
     mode=docker
@@ -384,14 +515,13 @@ case "$mode" in
 esac
 previous=$(readlink "$home_dir/current" || :)
 if [ -n "$previous" ]; then
-    echo "Existing installation found. Using its saved admin credentials." >&2
+    echo "Existing installation found. To reset its admin password, run sh deploy.sh passwd." >&2
 fi
 source_dir=${FASTGATEWAY_DATA_DIR:-}
 if [ -z "$source_dir" ] && [ -s ./fastgateway.db ]; then source_dir=$PWD; fi
 tag=${FASTGATEWAY_VERSION:-}
 if [ -z "$tag" ]; then
-    redirect=$(curl -fsSI --retry 2 --connect-timeout 10 --max-time 45 -o /dev/null -w '%{redirect_url}' "$repo/releases/latest")
-    case "$redirect" in "$repo/releases/tag/"*) tag=${redirect##*/};; *) die "Unexpected latest-release response";; esac
+    tag=$(latest_tag) || die "Cannot resolve the latest gateway release"
 fi
 printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || die "Expected a stable release tag, got $tag"
 

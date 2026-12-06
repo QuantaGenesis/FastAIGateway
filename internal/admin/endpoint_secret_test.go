@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"fastgateway/internal/crypto"
 	"fastgateway/internal/state"
@@ -28,7 +27,7 @@ func TestEndpointSecretLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	admin := New(st, state.NewManager(), nil, cipher, nil)
-	admin.sessions["admin-test"] = time.Now().Add(time.Minute)
+	authorizeTestSession(t, admin)
 	mux := http.NewServeMux()
 	admin.Register(mux)
 	request := func(method, suffix, body string, authed bool, status int) *httptest.ResponseRecorder {

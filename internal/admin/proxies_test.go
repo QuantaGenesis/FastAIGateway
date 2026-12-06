@@ -17,6 +17,15 @@ import (
 	"fastgateway/internal/store"
 )
 
+func authorizeTestSession(t *testing.T, a *Admin) {
+	t.Helper()
+	const hash = "test-session-hash"
+	if err := a.St.SetAdminPasswordHash(hash); err != nil {
+		t.Fatal(err)
+	}
+	a.sessions["admin-test"] = adminSession{expires: time.Now().Add(time.Minute), passwordHash: hash}
+}
+
 func newTestAdmin(t *testing.T) (*Admin, *store.Store, *http.ServeMux) {
 	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "gateway.db"))
@@ -29,7 +38,7 @@ func newTestAdmin(t *testing.T) (*Admin, *store.Store, *http.ServeMux) {
 		t.Fatal(err)
 	}
 	a := New(st, state.NewManager(), nil, cipher, nil)
-	a.sessions["admin-test"] = time.Now().Add(time.Minute)
+	authorizeTestSession(t, a)
 	mux := http.NewServeMux()
 	a.Register(mux)
 	return a, st, mux
@@ -47,6 +56,15 @@ func doReq(t *testing.T, mux *http.ServeMux, method, path, body string, authed b
 		t.Fatalf("%s %s returned %d, want %d (body: %s)", method, path, rec.Code, status, rec.Body.String())
 	}
 	return rec
+}
+
+func TestPasswordChangeInvalidatesIssuedSession(t *testing.T) {
+	_, st, mux := newTestAdmin(t)
+	doReq(t, mux, "GET", "/me", "", true, http.StatusOK)
+	if err := st.SetAdminPasswordHash("rotated-test-hash"); err != nil {
+		t.Fatal(err)
+	}
+	doReq(t, mux, "GET", "/me", "", true, http.StatusUnauthorized)
 }
 
 func TestProxyCRUDAndViews(t *testing.T) {

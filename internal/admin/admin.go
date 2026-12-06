@@ -40,8 +40,13 @@ type Admin struct {
 	Gateway *proxy.Gateway // the running gateway; drives the playground
 
 	mu         sync.Mutex
-	sessions   map[string]time.Time
+	sessions   map[string]adminSession
 	loginFails map[string]*failWindow
+}
+
+type adminSession struct {
+	expires      time.Time
+	passwordHash string // the credential that authenticated this session
 }
 
 type failWindow struct {
@@ -52,7 +57,7 @@ type failWindow struct {
 func New(st *store.Store, mgr *state.Manager, u *usage.Aggregator, c *crypto.Cipher, gw *proxy.Gateway) *Admin {
 	a := &Admin{
 		St: st, Mgr: mgr, Usage: u, Cipher: c, Gateway: gw,
-		sessions:   map[string]time.Time{},
+		sessions:   map[string]adminSession{},
 		loginFails: map[string]*failWindow{},
 	}
 	if gw != nil {
@@ -103,12 +108,13 @@ func (a *Admin) sessionOK(r *http.Request) bool {
 		return false
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	exp, ok := a.sessions[c.Value]
-	if !ok || time.Now().After(exp) {
+	session, ok := a.sessions[c.Value]
+	a.mu.Unlock()
+	if !ok || time.Now().After(session.expires) {
 		return false
 	}
-	return true
+	hash, err := a.St.GetAdminPasswordHash()
+	return err == nil && hash != "" && hash == session.passwordHash
 }
 
 func (a *Admin) requireAuth(next http.HandlerFunc) http.HandlerFunc {
@@ -255,7 +261,7 @@ func (a *Admin) handleLogin(w http.ResponseWriter, r *http.Request) {
 	rand.Read(tok)
 	sid := hex.EncodeToString(tok)
 	a.mu.Lock()
-	a.sessions[sid] = time.Now().Add(7 * 24 * time.Hour)
+	a.sessions[sid] = adminSession{expires: time.Now().Add(7 * 24 * time.Hour), passwordHash: h}
 	delete(a.loginFails, ip)
 	a.mu.Unlock()
 	http.SetCookie(w, &http.Cookie{

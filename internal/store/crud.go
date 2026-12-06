@@ -4,6 +4,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/url"
+	"path/filepath"
 	"strings"
 )
 
@@ -20,6 +23,31 @@ func (s *Store) tx(fn func(*sql.Tx) error) error {
 }
 
 // ---- admin ----
+
+// ReplaceAdminPasswordHash opens an existing database without running the
+// gateway's startup migrations. Only the installed admin account is updated.
+func ReplaceAdminPasswordHash(path, hash string) error {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	// A Windows drive letter also needs a leading slash in a file URI.
+	uri := url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(filepath.ToSlash(abs), "/"), RawQuery: "mode=rw&_pragma=busy_timeout(5000)"}
+	db, err := sql.Open("sqlite", uri.String())
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	result, err := db.Exec("UPDATE admin SET password_hash=? WHERE id=1", hash)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err == nil && n != 1 {
+		return fmt.Errorf("expected one existing admin account, found %d", n)
+	}
+	return err
+}
 
 func (s *Store) GetAdminPasswordHash() (string, error) {
 	var h string
