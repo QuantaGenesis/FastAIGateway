@@ -140,6 +140,7 @@ func (a *Admin) Register(mux *http.ServeMux) {
 	auth("POST /admin/api/providers", a.handleCreateProvider)
 	auth("GET /admin/api/providers/{id}", a.handleGetProvider)
 	auth("POST /admin/api/providers/{id}/proxies", a.handleAddProviderProxies)
+	auth("DELETE /admin/api/providers/{id}/proxies", a.handleClearProviderProxies)
 	auth("PUT /admin/api/providers/{id}", a.handleUpdateProvider)
 	auth("DELETE /admin/api/providers/{id}", a.handleDeleteProvider)
 	auth("POST /admin/api/providers/{id}/keys", a.handleAddKeys)
@@ -452,6 +453,23 @@ func (a *Admin) handleAddProviderProxies(w http.ResponseWriter, r *http.Request)
 		} else {
 			errJSON(w, err)
 		}
+		return
+	}
+	if err := a.rebuild(); err != nil {
+		errJSON(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (a *Admin) handleClearProviderProxies(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r, "id")
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad provider id"})
+		return
+	}
+	if err := a.St.ClearProviderProxies(id); err != nil {
+		errJSON(w, err)
 		return
 	}
 	if err := a.rebuild(); err != nil {

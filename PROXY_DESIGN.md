@@ -231,6 +231,7 @@ only the username as the handshake userid.
 | `POST /admin/api/proxies/{id}/check` | connectivity test through the proxy |
 | `POST /admin/api/proxies/bulk-check` | check selected `ids` against an optional `url` and stream one JSON result per line |
 | `POST /admin/api/providers/{id}/proxies` | append selected `proxy_ids` to the provider pool in order, skipping existing members |
+| `DELETE /admin/api/providers/{id}/proxies` | clear this provider’s pool and switch it to direct egress |
 
 **Test all** and **Check selected** send one batch request. Up to eight server
 workers probe registered proxies concurrently and stream results in completion

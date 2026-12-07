@@ -103,6 +103,45 @@ func TestAddProviderProxies(t *testing.T) {
 	}
 }
 
+func TestClearProviderProxies(t *testing.T) {
+	a, st, mux := newTestAdmin(t)
+	const count = 100
+	var urls []string
+	for i := range count {
+		urls = append(urls, fmt.Sprintf("http://proxy-%d.invalid:8080", i))
+	}
+	doReq(t, mux, "POST", "/proxies/bulk", `{"urls":`+strconv.Quote(strings.Join(urls, "\n"))+`}`, true, 200)
+	proxies, err := st.ListProxies()
+	if err != nil || len(proxies) != count {
+		t.Fatalf("imported %d proxies: %v", len(proxies), err)
+	}
+	var ids []int64
+	for _, px := range proxies {
+		ids = append(ids, px.ID)
+	}
+	target := store.Provider{Name: "target", Protocol: "openai", BaseURL: "http://target.invalid", Enabled: true, ProxyIDs: ids}
+	other := store.Provider{Name: "other", Protocol: "openai", BaseURL: "http://other.invalid", Enabled: true, ProxyIDs: ids}
+	for _, p := range []*store.Provider{&target, &other} {
+		if err := st.CreateProvider(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := fmt.Sprintf("/providers/%d/proxies", target.ID)
+	doReq(t, mux, "DELETE", path, "", false, 401)
+	doReq(t, mux, "DELETE", "/providers/9999/proxies", "", true, 404)
+	doReq(t, mux, "DELETE", path, "", true, 200)
+	snap := a.Mgr.Load()
+	cleared := snap.Providers[target.ID]
+	if cleared == nil || cleared.ProxyRequired || len(cleared.Proxies) != 0 {
+		t.Fatal("cleared provider should use direct egress")
+	}
+	shared := snap.Providers[other.ID]
+	if shared == nil || !shared.ProxyRequired || len(shared.Proxies) != count || len(snap.Proxies) != count {
+		t.Fatal("expected all shared proxies to remain routable through the other provider")
+	}
+	doReq(t, mux, "DELETE", path, "", true, 200) // retry on an empty pool
+}
+
 func TestProxyCRUDAndViews(t *testing.T) {
 	_, st, mux := newTestAdmin(t)
 

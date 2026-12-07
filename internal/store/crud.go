@@ -168,6 +168,18 @@ func (s *Store) AddProviderProxies(id int64, ids []int64) error {
 	})
 }
 
+func (s *Store) ClearProviderProxies(id int64) error {
+	res, err := s.db.Exec("UPDATE providers SET proxy_ids='[]' WHERE id=?", id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n == 0 {
+		return ErrNotFound
+	}
+	return err
+}
+
 // ---- provider keys ----
 
 // KeyEntry is one pre-encrypted upstream key to insert.

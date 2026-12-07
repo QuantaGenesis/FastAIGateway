@@ -1050,6 +1050,24 @@
           all.focus();
         };
 
+        const removeAll = async (event) => {
+          const button = event.currentTarget;
+          const count = assigned.size;
+          const members = count === 1 ? "1 proxy" : `all ${count} proxies`;
+          if (!(await FG.confirm("Remove all proxies from provider",
+            `Remove ${members} from "${p.name}"? New requests to this provider will connect directly from the gateway.`,
+            "Remove all"))) return;
+          FG.withSpinner(button, true, "Removing…");
+          try {
+            await api.del(`/providers/${p.id}/proxies`);
+            FG.toast("All proxies removed from " + p.name, "success");
+            await load();
+          } catch (ex) {
+            FG.toast("Could not clear the proxy pool: " + ex.message, "error");
+            FG.withSpinner(button, false);
+          }
+        };
+
         const savePool = async (ids) => {
           try {
             await api.put("/providers/" + p.id, { ...p, proxy_ids: ids });
@@ -1067,6 +1085,8 @@
             h("div", { class: "card-title" },
               h("h3", null, "Egress proxy pool"),
               h("div", { class: "side" },
+                assigned.size ? h("button", { class: "btn sm danger", type: "button",
+                  title: "Remove every proxy from this provider", onclick: removeAll }, FG.icons.x(), " Remove all") : null,
                 proxies.length ? h("button", { class: "btn sm", type: "button", disabled: !available.length,
                     title: available.length ? "Choose proxies to append to this pool" : "No more enabled proxies to add",
                     onclick: addProxies }, FG.icons.plus(), " Add proxies")

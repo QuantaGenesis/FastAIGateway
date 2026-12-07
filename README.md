@@ -113,6 +113,9 @@ with an automatic name, and duplicates or invalid lines are reported per
 line). On the provider detail page, open **Egress proxy pool → Add proxies**.
 Choose individual proxies or **Select all**, then **Add selected** to append
 them in list order. The picker offers enabled proxies outside the current pool.
+Use **Remove all** in the same panel to detach every proxy from this provider.
+Once you confirm, new requests to this provider connect directly. The proxies
+remain available under **Proxies** and in any other provider pools that use them.
 Under **API keys**, **Check all** checks up to four keys concurrently, honoring
 a lower concurrency setting on the provider. Each row shows its own verdict.
 Every upstream call for that provider (inference, key checks, model
