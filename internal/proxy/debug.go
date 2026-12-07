@@ -25,6 +25,7 @@ var debugCtxKey debugCtxKeyType
 // DebugAttempt is one upstream attempt as recorded for the playground.
 type DebugAttempt struct {
 	Provider     string
+	ProxyName    string
 	Protocol     string
 	Model        string
 	KeyID        int64
@@ -137,6 +138,7 @@ func (w *captureWriter) Flush()                      {}
 // PlaygroundAttempt is the playground JSON view of one upstream attempt.
 type PlaygroundAttempt struct {
 	Provider     string `json:"provider"`
+	ProxyName    string `json:"proxy_name,omitempty"`
 	Protocol     string `json:"protocol"`
 	Model        string `json:"model"`
 	KeyID        int64  `json:"key_id"`
@@ -193,7 +195,7 @@ func (g *Gateway) PlaygroundChat(ctx context.Context, apiKey string, body []byte
 	}
 	for _, a := range dbg.Attempts() {
 		res.Attempts = append(res.Attempts, PlaygroundAttempt{
-			Provider: a.Provider, Protocol: a.Protocol, Model: a.Model, KeyID: a.KeyID, URL: a.URL,
+			Provider: a.Provider, ProxyName: a.ProxyName, Protocol: a.Protocol, Model: a.Model, KeyID: a.KeyID, URL: a.URL,
 			RequestBody: string(a.RequestBody), ResponseBody: string(a.ResponseBody),
 			Truncated: a.Truncated, Err: a.Err, Status: a.Status,
 			TTFBMS: a.TTFBMS, TotalMS: a.TotalMS,

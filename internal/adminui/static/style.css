@@ -568,6 +568,7 @@ code, .mono { font-family: var(--mono); font-size: 12px; }
 }
 .step-keys-summary { font-family: var(--mono); color: var(--text); font-size: 11px; font-weight: 600; }
 .key-picks { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.proxy-picker { display: grid; justify-items: start; gap: 12px; min-width: 0; margin: 0; padding: 0; border: 0; }
 .key-pick {
   display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
   font-size: 11.5px; color: var(--muted); font-family: var(--mono);

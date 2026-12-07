@@ -3,12 +3,15 @@ package admin
 import (
 	"bytes"
 	"encoding/json"
-	"io"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -65,6 +68,39 @@ func TestPasswordChangeInvalidatesIssuedSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	doReq(t, mux, "GET", "/me", "", true, http.StatusUnauthorized)
+}
+
+func TestAddProviderProxies(t *testing.T) {
+	_, st, mux := newTestAdmin(t)
+	p := store.Provider{Name: "provider", BaseURL: "http://upstream.invalid", Protocol: "openai", Enabled: true}
+	if err := st.CreateProvider(&p); err != nil {
+		t.Fatal(err)
+	}
+	var ids []int64
+	for i := range 4 {
+		rec := doReq(t, mux, "POST", "/proxies", fmt.Sprintf(`{"name":"p%d","url":"http://proxy.invalid","enabled":%t}`, i, i != 3), true, 200)
+		var px store.Proxy
+		if err := json.Unmarshal(rec.Body.Bytes(), &px); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, px.ID)
+	}
+	path := fmt.Sprintf("/providers/%d/proxies", p.ID)
+	add := func(status int, chosen ...int64) {
+		body, _ := json.Marshal(map[string][]int64{"proxy_ids": chosen})
+		doReq(t, mux, "POST", path, string(body), true, status)
+	}
+	add(200, ids[1])
+	add(409, ids[2], ids[3]) // disabled member rejects the whole batch
+	add(409, ids[2], 9999)
+	add(200, ids[0], ids[1], ids[2])
+	add(200, ids[0], ids[2]) // retry
+	add(400)
+	doReq(t, mux, "POST", path, `{"proxy_ids":[1]}`, false, 401)
+	got, err := st.ListProviders()
+	if err != nil || len(got) != 1 || !slices.Equal(got[0].ProxyIDs, []int64{ids[1], ids[0], ids[2]}) || got[0].BaseURL != p.BaseURL {
+		t.Fatalf("unexpected provider after appending proxies: %v, %v", got, err)
+	}
 }
 
 func TestProxyCRUDAndViews(t *testing.T) {
@@ -324,12 +360,26 @@ func TestBulkDeleteProxies(t *testing.T) {
 
 func TestProxyCheck(t *testing.T) {
 	_, _, mux := newTestAdmin(t)
+	if target, err := proxyCheckTarget(" "); err != nil || target != "https://api.openai.com/v1/models" {
+		t.Fatalf("default check target = %q, %v", target, err)
+	}
 	// the "proxy" is a plain http server: Go's transport sends absolute-form
 	// requests to it when configured as an http proxy, so it doubles as a
 	// working proxy for the check
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(200)
-		io.WriteString(w, "{}")
+		switch {
+		case r.Method == http.MethodConnect && r.Host == "api.openai.com:443":
+			w.WriteHeader(http.StatusForbidden)
+		case r.URL.String() == "http://checktarget.invalid/ping":
+			w.WriteHeader(http.StatusOK)
+		case r.URL.String() == "http://checktarget.invalid/blocked?probe=1":
+			w.WriteHeader(http.StatusForbidden)
+		case r.URL.String() == "http://checktarget.invalid/login":
+			w.WriteHeader(http.StatusUnauthorized)
+		default:
+			t.Errorf("unexpected probe %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+		}
 	}))
 	t.Cleanup(target.Close)
 
@@ -349,6 +399,22 @@ func TestProxyCheck(t *testing.T) {
 	if json.Unmarshal(rec.Body.Bytes(), &res) != nil || !res.OK || res.Status != 200 {
 		t.Fatalf("check through working proxy = %+v (%s)", res, rec.Body.String())
 	}
+	path := "/proxies/" + strconv.FormatInt(p.ID, 10) + "/check"
+	for _, tc := range []struct {
+		body   string
+		ok     bool
+		status int
+	}{
+		{`{"url":"http://checktarget.invalid/blocked?probe=1"}`, false, 403},
+		{`{}`, false, 403}, // default HTTPS target, forbidden at CONNECT
+		{`{"url":"http://checktarget.invalid/login"}`, true, 401},
+	} {
+		rec := doReq(t, mux, "POST", path, tc.body, true, 200)
+		if json.Unmarshal(rec.Body.Bytes(), &res) != nil || res.OK != tc.ok || res.Status != tc.status ||
+			!strings.Contains(res.Detail, http.StatusText(tc.status)) {
+			t.Errorf("check %s: got %s", tc.body, rec.Body)
+		}
+	}
 
 	// a dead proxy reports a connect error, not a 500
 	dead := doReq(t, mux, "POST", "/proxies",
@@ -365,6 +431,70 @@ func TestProxyCheck(t *testing.T) {
 
 	doReq(t, mux, "POST", "/proxies/999/check", `{}`, true, 404)
 	doReq(t, mux, "POST", "/proxies/"+strconv.FormatInt(p.ID, 10)+"/check", `{"url":"::::"}`, true, 400)
+	doReq(t, mux, "POST", path, `{"url":"ftp://checktarget.invalid/path"}`, true, 400)
+}
+
+func TestBulkProxyCheck(t *testing.T) {
+	_, _, mux := newTestAdmin(t)
+	doReq(t, mux, "POST", "/proxies/bulk-check", `{"ids":[1]}`, false, 401)
+	doReq(t, mux, "POST", "/proxies/bulk-check", `{"ids":[]}`, true, 400)
+	doReq(t, mux, "POST", "/proxies/bulk-check", `{"ids":[1],"url":"file:///tmp"}`, true, 400)
+
+	const count = proxyCheckWorkers + 3
+	var active atomic.Int32
+	var release sync.Once
+	ready := make(chan struct{})
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := active.Add(1)
+		defer active.Add(-1)
+		if n == proxyCheckWorkers {
+			release.Do(func() { close(ready) })
+		}
+		if n > proxyCheckWorkers {
+			t.Errorf("batch exceeded worker limit: %d", n)
+		}
+		select {
+		case <-ready:
+		case <-time.After(3 * time.Second):
+			t.Error("batch did not start the checks concurrently")
+		}
+		if r.URL.String() != "http://probe.invalid/test" {
+			t.Errorf("unexpected target %v", r.URL)
+		}
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer proxy.Close()
+	var ids []int64
+	for i := range count {
+		row := doReq(t, mux, "POST", "/proxies", fmt.Sprintf(`{"name":"probe-%d","url":%q}`, i, proxy.URL), true, 200)
+		var p store.Proxy
+		if err := json.Unmarshal(row.Body.Bytes(), &p); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, p.ID)
+	}
+	body, _ := json.Marshal(map[string]any{"ids": append(ids, ids[0]), "url": "http://probe.invalid/test"})
+	rec := doReq(t, mux, "POST", "/proxies/bulk-check", string(body), true, 200)
+	if !rec.Flushed {
+		t.Fatal("batch results were not flushed")
+	}
+	lines := strings.Split(strings.TrimSpace(rec.Body.String()), "\n")
+	if len(lines) != count {
+		t.Fatalf("expected %d distinct results, got %d", count, len(lines))
+	}
+	seen := make(map[int64]bool)
+	for _, line := range lines {
+		var result proxyCheckResult
+		if err := json.Unmarshal([]byte(line), &result); err != nil || result.OK || result.Status != 403 || seen[result.ID] {
+			t.Fatalf("unexpected result %s", line)
+		}
+		seen[result.ID] = true
+	}
+	for _, id := range ids {
+		if !seen[id] {
+			t.Fatalf("missing result for proxy %d", id)
+		}
+	}
 }
 
 func aDecrypt(t *testing.T, enc []byte) (string, error) {

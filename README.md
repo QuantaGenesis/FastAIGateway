@@ -13,7 +13,8 @@ memory and ships with an admin UI in a single binary.
 - **Admin** — discover models, manage encrypted keys and client quotas, track
   usage, copy ready-to-run cURL, Python, and Node.js requests, and test any
   combo end-to-end in a chat **Playground** that shows the raw upstream
-  request, raw output, and latency per attempt.
+  request, raw output, latency, and the name of the proxy used for each
+  proxied attempt.
 
 ## Quick start
 
@@ -109,8 +110,12 @@ Define proxies under **Proxies** as full URLs — `http://proxy.corp:8080`,
 `socks5://user:pass@10.0.0.5:1080`, `socks4://host:1080` — or paste a whole
 list with **Import list** (one URL per line; each line imports independently
 with an automatic name, and duplicates or invalid lines are reported per
-line). Then open a provider and assign one or more to its **Egress proxy
-pool**. Every upstream call for that provider (inference, key checks, model
+line). On the provider detail page, open **Egress proxy pool → Add proxies**.
+Choose individual proxies or **Select all**, then **Add selected** to append
+them in list order. The picker offers enabled proxies outside the current pool.
+Under **API keys**, **Check all** checks up to four keys concurrently, honoring
+a lower concurrency setting on the provider. Each row shows its own verdict.
+Every upstream call for that provider (inference, key checks, model
 discovery) goes through the pool:
 
 - members rotate round-robin per request;
@@ -122,7 +127,11 @@ discovery) goes through the pool:
 Proxy credentials are sealed with the gateway master key and are never
 shown again after creation; edits can keep the stored URL. Use **Check** on
 a proxy to verify the tunnel with one request, or **Test all** to check every
-proxy with live per-row results and remove the failures in one click. Rows
+proxy. The gateway checks up to eight proxies concurrently and shows each result as
+it arrives. **Stop** cancels the running batch. **Check target** accepts an HTTP or HTTPS URL
+for individual, selected, and bulk checks. The default is `https://api.openai.com/v1/models`.
+A connection error or HTTP 403 marks the check as failed. HTTP 401 from a target
+requiring authentication counts as reachable. Rows
 are multi-selectable for bulk checks and deletion, **Clear all** empties the
 registry, and the same multi-select delete is available for client API keys.
 If the proxy intercepts TLS and re-presents the target with its own

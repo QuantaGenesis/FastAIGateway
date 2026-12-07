@@ -861,8 +861,13 @@
               FG.withSpinner(checkBtn, false);
               return ok;
             };
-            checkBtn.addEventListener("click", runCheck);
-            checkers.push(runCheck);
+            let inFlight = null;
+            const check = () => {
+              if (!inFlight) inFlight = runCheck().finally(() => { inFlight = null; });
+              return inFlight;
+            };
+            checkBtn.addEventListener("click", check);
+            checkers.push(check);
             table.append(h("tr", null,
               h("td", null, keyChip("key #" + k.id)),
               h("td", { class: "muted" }, k.name || "—"),
@@ -953,13 +958,27 @@
           class: "btn sm", type: "button", title: "Verify every key against the provider",
           onclick: async () => {
             if (!checkers.length) return;
-            FG.withSpinner(checkAllBtn, true, "Checking…");
-            let ok = 0;
-            for (const run of checkers) {
-              if (await run()) ok++;
+            const total = checkers.length;
+            const queue = checkers.values();
+            let ok = 0, done = 0;
+            FG.withSpinner(checkAllBtn, true, `Checking 0/${total}…`);
+            const worker = async () => {
+              for (const check of queue) {
+                if (gen !== FG.renderGen || !table.isConnected) return;
+                if (await check()) ok++;
+                done++;
+                FG.withSpinner(checkAllBtn, true, `Checking ${done}/${total}…`);
+              }
+            };
+            try {
+              const parallel = Math.min(total, 4, p.max_inflight > 0 ? p.max_inflight : 4);
+              await Promise.all(Array.from({ length: parallel }, worker));
+              if (gen === FG.renderGen && table.isConnected) {
+                FG.toast(`${ok}/${total} keys valid`, ok === total ? "success" : "error");
+              }
+            } finally {
+              FG.withSpinner(checkAllBtn, false);
             }
-            FG.withSpinner(checkAllBtn, false);
-            FG.toast(`${ok}/${checkers.length} keys valid`, ok === checkers.length ? "success" : "error");
           },
         }, FG.icons.play(), " Check all");
         return h("div", { class: "card" },
@@ -985,6 +1004,51 @@
         try { proxies = (await api.get("/proxies")) || []; } catch (_) { proxies = []; }
         const byID = new Map(proxies.map((x) => [x.id, x]));
         const pool = () => (p.proxy_ids || []).map((id) => byID.get(id)).filter(Boolean);
+        const assigned = new Set(p.proxy_ids || []);
+        const available = proxies.filter((px) => px.enabled && !assigned.has(px.id));
+
+        const addProxies = () => {
+          const selected = new Set();
+          const boxes = new Map();
+          const err = FG.formError();
+          const add = h("button", { class: "btn primary", type: "button", disabled: true }, "Add selected");
+          const all = FG.headCheck(available, selected, () => {
+            for (const [id, box] of boxes) box.checked = selected.has(id);
+            sync();
+          });
+          const sync = () => {
+            all.sync();
+            add.disabled = !selected.size;
+            add.textContent = selected.size ? `Add selected (${selected.size})` : "Add selected";
+          };
+          const choices = h("fieldset", { class: "proxy-picker" },
+            h("label", { class: "key-pick" }, all, `Select all (${available.length})`),
+            h("div", { class: "key-picks" }, available.map((px) => {
+              const box = FG.rowCheck(selected, px.id, sync);
+              boxes.set(px.id, box);
+              return h("label", { class: "key-pick" }, box, px.name,
+                h("span", { class: "mono small muted" }, px.scheme + " " + px.host));
+            })));
+          const modal = FG.modal("Add proxies — " + p.name, h("div", null, choices, err),
+            [h("button", { class: "btn ghost", type: "button", onclick: () => modal.close() }, "Cancel"), add]);
+          add.addEventListener("click", async () => {
+            choices.disabled = true;
+            FG.withSpinner(add, true, "Adding…");
+            err.hide();
+            try {
+              const ids = available.filter((px) => selected.has(px.id)).map((px) => px.id);
+              await api.post(`/providers/${p.id}/proxies`, { proxy_ids: ids });
+              modal.close();
+              FG.toast("Egress pool updated", "success");
+              await load();
+            } catch (ex) {
+              err.show(ex.message);
+              choices.disabled = false;
+              FG.withSpinner(add, false);
+            }
+          });
+          all.focus();
+        };
 
         const savePool = async (ids) => {
           try {
@@ -999,19 +1063,13 @@
         const render = () => {
           card.innerHTML = "";
           const rows = pool();
-          const assignSel = h("select", { class: "select" },
-            h("option", { value: "" }, "Add proxy to pool…"),
-            ...proxies.filter((x) => x.enabled && !(p.proxy_ids || []).includes(x.id))
-              .map((x) => h("option", { value: String(x.id) }, `${x.name} (${x.scheme} ${x.host})`)));
-          assignSel.addEventListener("change", () => {
-            if (!assignSel.value) return;
-            savePool([...(p.proxy_ids || []), parseInt(assignSel.value)]);
-          });
           card.append(
             h("div", { class: "card-title" },
               h("h3", null, "Egress proxy pool"),
               h("div", { class: "side" },
-                proxies.length ? assignSel
+                proxies.length ? h("button", { class: "btn sm", type: "button", disabled: !available.length,
+                    title: available.length ? "Choose proxies to append to this pool" : "No more enabled proxies to add",
+                    onclick: addProxies }, FG.icons.plus(), " Add proxies")
                   : h("a", { class: "btn ghost sm", href: "#/proxies" }, FG.icons.plus(), " Create proxy"))),
             rows.length ? h("table", { class: "table" },
               h("tr", null, h("th", { class: "num" }, "#"), h("th", null, "Proxy"), h("th", null, "Address"),
@@ -1186,13 +1244,13 @@
       let allProxies = [];
       const selected = new Set();  // proxy ids checked in the table
       const testResults = new Map(); // proxy id -> last tunnel-check verdict
-      let testRun = null;           // {cancelled, done, total} while a batch runs
+      let testRun = null;           // controller and progress for the current batch
       let query = "";
-      let statusFilter = "all";     // all | active | cooling | disabled | unassigned
+      let statusFilter = "all";
       let sortMode = "added";      // added | name | errors | calls
       let loadVersion = 0;
       let headBox = null;
-      const rowRefs = new Map();    // id -> {resEl, checkBtn, box} for live updates
+      const rowRefs = new Map();    // visible rows, for live check and selection updates
 
       const proxyModal = (existing) => {
         const isEdit = !!existing;
@@ -1297,13 +1355,19 @@
       };
 
       /* ---- filtering & sorting ---- */
-      const statusOf = (px) => !px.enabled ? "disabled" : px.cooldown_remain_ms > 0 ? "cooling" : "active";
+      const statusOf = (px) => {
+        if (!px.enabled) return "disabled";
+        if (px.cooldown_remain_ms > 0) return "cooling";
+        return testResults.get(px.id)?.ok === false ? "failed" : "active";
+      };
 
       const shownRows = () => {
         const q = query.trim().toLowerCase();
         const rows = allProxies.filter((px) => {
           if (statusFilter === "unassigned") {
             if ((px.used_by || []).length) return false;
+          } else if (statusFilter === "failed") {
+            if (testResults.get(px.id)?.ok !== false) return false;
           } else if (statusFilter !== "all" && statusOf(px) !== statusFilter) {
             return false;
           }
@@ -1322,6 +1386,13 @@
       };
 
       /* ---- tunnel checks: one row, or a bounded-parallel batch ---- */
+      const targetInput = h("input", {
+        id: "proxy-check-target", class: "input compact mono", type: "url",
+        placeholder: "https://api.openai.com/v1/models", pattern: "[Hh][Tt][Tt][Pp][Ss]?://.+",
+        title: "Enter an HTTP or HTTPS URL", autocomplete: "off",
+        oninput: () => { if (testResults.size) clearResults(); },
+      });
+      const checkTarget = () => targetInput.value.trim() || targetInput.placeholder;
       const resultBadge = (r) => {
         const txt = r.ok
           ? `✓ ${r.status || "tunnel ok"} · ${r.latency_ms}ms`
@@ -1332,59 +1403,67 @@
         return b;
       };
 
-      const checkOne = async (px, resEl, btn) => {
-        FG.withSpinner(btn, true, "Checking…");
-        resEl.innerHTML = "";
-        let r;
-        try {
-          r = await api.post(`/proxies/${px.id}/check`);
-        } catch (ex) {
-          r = { ok: false, detail: ex.message };
-        }
-        FG.withSpinner(btn, false);
-        testResults.set(px.id, r);
-        resEl.append(resultBadge(r));
+      const clearResults = () => {
+        testResults.clear();
+        renderTable();
         syncStrip();
-        return r.ok;
       };
 
-      // runChecks tests many proxies with a small worker pool so results land
-      // row by row instead of blocking on one long request. Clicking the
-      // button again (or any Test-all trigger) cancels after in-flight calls.
+      const showResult = (id, r) => {
+        testResults.set(id, r);
+        if (statusFilter === "active" || statusFilter === "failed") {
+          renderTable();
+        } else {
+          const ref = rowRefs.get(id);
+          if (ref) paintStatus(ref.px, ref.statusCell);
+        }
+        syncStrip();
+      };
+
+      const checkOne = async (px, btn) => {
+        if (!targetInput.reportValidity()) return;
+        FG.withSpinner(btn, true, "Checking…");
+        try {
+          const target = checkTarget();
+          const r = await api.post(`/proxies/${px.id}/check`, { url: target });
+          if (target === checkTarget()) showResult(px.id, r);
+        } catch (ex) {
+          FG.toast(ex.message, "error");
+        } finally {
+          FG.withSpinner(btn, false);
+        }
+      };
+
       const runChecks = async (ids) => {
-        if (!ids.length) return;
-        if (testRun) { testRun.cancelled = true; return; }
-        testRun = { cancelled: false, done: 0, total: ids.length };
-        syncTestAllBtn();
+        if (testRun) { testRun.controller.abort(); return; }
+        if (!ids.length || !targetInput.reportValidity()) return;
+        const controller = new AbortController();
+        const cancel = () => controller.abort();
+        window.addEventListener("hashchange", cancel, { once: true });
+        testRun = { controller, done: 0, total: ids.length };
+        targetInput.disabled = true;
+        for (const id of ids) testResults.delete(id);
+        renderTable();
         syncStrip();
-        const queue = [...ids];
-        const worker = async () => {
-          for (;;) {
-            if (testRun.cancelled) return;
-            const id = queue.shift();
-            if (id == null) return;
-            let r;
-            try {
-              r = await api.post(`/proxies/${id}/check`);
-            } catch (ex) {
-              if (ex.status === 401) { testRun.cancelled = true; return; }
-              r = { ok: false, detail: ex.message };
-            }
-            testResults.set(id, r);
+        try {
+          await api.postLines("/proxies/bulk-check", { ids, url: checkTarget() }, controller.signal, (r) => {
             testRun.done++;
-            const ref = rowRefs.get(id);
-            if (ref) {
-              ref.resEl.innerHTML = "";
-              ref.resEl.append(resultBadge(r));
-            }
+            showResult(r.id, r);
             syncTestAllBtn();
-            syncStrip();
+          });
+          if (testRun.done !== testRun.total && !controller.signal.aborted) {
+            FG.toast("Proxy check ended before all results arrived.", "error");
           }
-        };
-        await Promise.all(Array.from({ length: Math.min(6, ids.length) }, worker));
-        testRun = null;
-        syncTestAllBtn();
-        syncStrip();
+        } catch (ex) {
+          if (!controller.signal.aborted) FG.toast(ex.message, "error");
+        } finally {
+          window.removeEventListener("hashchange", cancel);
+          controller.abort();
+          testRun = null;
+          targetInput.disabled = false;
+          renderTable();
+          syncStrip();
+        }
       };
 
       /* ---- bulk deletion (selection, purge-failed, clear-all) ---- */
@@ -1466,7 +1545,7 @@
             : null,
           h("button", {
             class: "btn ghost sm", type: "button", style: { marginLeft: "auto" },
-            onclick: () => { testResults.clear(); syncStrip(); },
+            onclick: clearResults,
           }, "Clear results")));
       };
 
@@ -1496,6 +1575,7 @@
       const statusSel = h("select", { class: "select", style: { width: "auto" }, onchange: (e) => { statusFilter = e.target.value; renderTable(); } },
         h("option", { value: "all" }, "All statuses"),
         h("option", { value: "active" }, "Active"),
+        h("option", { value: "failed" }, "Failed check"),
         h("option", { value: "cooling" }, "Cooling"),
         h("option", { value: "disabled" }, "Disabled"),
         h("option", { value: "unassigned" }, "Unassigned"));
@@ -1507,28 +1587,35 @@
         h("option", { value: "calls" }, "Most calls"));
       sortSel.value = sortMode;
       const countEl = h("span", { class: "small muted mono", style: { marginLeft: "auto" } });
-      const toolbar = h("div", { class: "toolbar" }, searchInput, statusSel, sortSel, countEl);
+      const toolbar = h("div", { class: "toolbar" },
+        h("label", { for: "proxy-check-target" }, "Check target"), targetInput, searchInput, statusSel, sortSel, countEl);
       const panel = h("div", { class: "table-panel" });
       const clearAllBtn = h("button", {
         class: "btn danger", type: "button", title: "Delete every proxy",
         onclick: () => clearAll(),
       }, FG.icons.trash(), " Clear all");
 
+      const paintStatus = (px, cell) => {
+        cell.replaceChildren();
+        const result = testResults.get(px.id);
+        if (result) cell.append(resultBadge(result), " ");
+        if (!px.enabled) cell.append(FG.badge("disabled", ""));
+        else if (px.cooldown_remain_ms > 0) {
+          const cooldown = FG.cooldownBadge();
+          cooldown.update(px.cooldown_remain_ms);
+          cell.append(cooldown);
+        } else if (!result) cell.append(FG.badge("active", "success"));
+      };
       const proxyRow = (px) => {
-        const resEl = h("span", { style: { display: "inline-flex", verticalAlign: "middle", marginRight: "6px" } });
-        const prior = testResults.get(px.id);
-        if (prior) resEl.append(resultBadge(prior));
+        const statusCell = h("td");
+        paintStatus(px, statusCell);
         const checkBtn = h("button", {
           class: "btn ghost sm", type: "button",
           title: "Test the tunnel with one request through the proxy",
-          onclick: () => checkOne(px, resEl, checkBtn),
+          onclick: () => checkOne(px, checkBtn),
         }, FG.icons.play(), " Check");
         const box = FG.rowCheck(selected, px.id, () => syncBar());
-        rowRefs.set(px.id, { id: px.id, resEl, checkBtn, box });
-        let statusEl;
-        if (!px.enabled) statusEl = FG.badge("disabled", "");
-        else if (px.cooldown_remain_ms > 0) { statusEl = FG.cooldownBadge(); statusEl.update(px.cooldown_remain_ms); }
-        else statusEl = FG.badge("active", "success");
+        rowRefs.set(px.id, { id: px.id, px, statusCell, box });
         const toggleBtn = h("button", {
           class: "btn ghost sm", type: "button", onclick: async () => {
             toggleBtn.disabled = true;
@@ -1554,7 +1641,7 @@
             : h("span", { class: "small faint" }, "—")),
           h("td", { class: "num small mono" }, FG.fmt(px.calls || 0)),
           h("td", { class: "num small mono" }, px.errors ? h("span", { style: { color: "var(--error)" } }, FG.fmt(px.errors)) : h("span", { class: "faint" }, "—")),
-          h("td", null, resEl, statusEl),
+          statusCell,
           h("td", { style: { textAlign: "right", whiteSpace: "nowrap" } },
             checkBtn, " ",
             h("button", { class: "btn ghost sm", type: "button", title: "Edit proxy", onclick: () => proxyModal(px) }, FG.icons.edit()), " ",
@@ -2479,6 +2566,7 @@
             FG.protocolChip(a.protocol),
             h("span", { class: "mono small muted" }, a.model),
             h("span", { class: "small muted mono" }, "key #" + a.key_id + (a.key_name ? " " + a.key_name : "")),
+            a.proxy_name ? h("span", { class: "chip" }, "Proxy · " + a.proxy_name) : null,
             FG.badge(String(a.status), a.status >= 200 && a.status < 400 ? "success" : a.status === 0 ? "" : "error", false),
             a.ttfb_ms > 0 || a.total_ms > 0 ? h("span", { class: "small faint mono" }, a.ttfb_ms + " / " + a.total_ms + " ms") : null);
           const body = [

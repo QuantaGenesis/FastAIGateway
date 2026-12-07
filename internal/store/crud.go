@@ -124,6 +124,50 @@ func (s *Store) DeleteProvider(id int64) error {
 	return nil
 }
 
+var ErrProxyUnavailable = errors.New("a selected proxy was removed or disabled")
+
+// AddProviderProxies appends to the current pool in the submitted order.
+// Concurrent additions and retries preserve existing assignments and settings.
+func (s *Store) AddProviderProxies(id int64, ids []int64) error {
+	return s.tx(func(tx *sql.Tx) error {
+		var raw string
+		err := tx.QueryRow("SELECT proxy_ids FROM providers WHERE id=?", id).Scan(&raw)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		pool := decodeIDList(raw)
+		seen := make(map[int64]bool, len(pool))
+		for _, pid := range pool {
+			seen[pid] = true
+		}
+		original := len(pool)
+		for _, pid := range ids {
+			if !seen[pid] {
+				pool = append(pool, pid)
+				seen[pid] = true
+			}
+		}
+		if len(pool) == original {
+			return nil
+		}
+		var unavailable bool
+		err = tx.QueryRow(`SELECT EXISTS (
+			SELECT value FROM json_each(?) EXCEPT SELECT id FROM proxies WHERE enabled=1
+		)`, encodeIDList(pool[original:])).Scan(&unavailable)
+		if err != nil {
+			return err
+		}
+		if unavailable {
+			return ErrProxyUnavailable
+		}
+		_, err = tx.Exec("UPDATE providers SET proxy_ids=? WHERE id=?", encodeIDList(pool), id)
+		return err
+	})
+}
+
 // ---- provider keys ----
 
 // KeyEntry is one pre-encrypted upstream key to insert.
@@ -255,6 +299,16 @@ func (s *Store) ListAllProviderKeyIDs() (map[int64]int64, error) {
 }
 
 // ---- egress proxies ----
+
+// ProxyConnection loads the settings for a check when the routing snapshot
+// has no client for this proxy.
+func (s *Store) ProxyConnection(id int64) (encrypted []byte, skipTLS bool, err error) {
+	err = s.db.QueryRow("SELECT url_encrypted,skip_tls_verify FROM proxies WHERE id=?", id).Scan(&encrypted, &skipTLS)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = ErrNotFound
+	}
+	return
+}
 
 func (s *Store) ListProxies() ([]Proxy, error) {
 	rows, err := s.db.Query(`SELECT id,name,scheme,host,url_encrypted,skip_tls_verify,enabled,created_at FROM proxies ORDER BY id`)

@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -140,6 +139,7 @@ func (a *Admin) Register(mux *http.ServeMux) {
 	auth("GET /admin/api/providers", a.handleListProviders)
 	auth("POST /admin/api/providers", a.handleCreateProvider)
 	auth("GET /admin/api/providers/{id}", a.handleGetProvider)
+	auth("POST /admin/api/providers/{id}/proxies", a.handleAddProviderProxies)
 	auth("PUT /admin/api/providers/{id}", a.handleUpdateProvider)
 	auth("DELETE /admin/api/providers/{id}", a.handleDeleteProvider)
 	auth("POST /admin/api/providers/{id}/keys", a.handleAddKeys)
@@ -151,6 +151,7 @@ func (a *Admin) Register(mux *http.ServeMux) {
 	auth("GET /admin/api/proxies", a.handleListProxies)
 	auth("POST /admin/api/proxies", a.handleCreateProxy)
 	auth("POST /admin/api/proxies/bulk", a.handleBulkCreateProxies)
+	auth("POST /admin/api/proxies/bulk-check", a.handleBulkCheckProxies)
 	auth("POST /admin/api/proxies/bulk-delete", a.handleBulkDeleteProxies)
 	auth("PUT /admin/api/proxies/{id}", a.handleUpdateProxy)
 	auth("DELETE /admin/api/proxies/{id}", a.handleDeleteProxy)
@@ -427,6 +428,37 @@ func (a *Admin) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, p)
+}
+
+func (a *Admin) handleAddProviderProxies(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r, "id")
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad provider id"})
+		return
+	}
+	var body struct {
+		IDs []int64 `json:"proxy_ids"`
+	}
+	if !jsonBody(w, r, &body) {
+		return
+	}
+	if len(body.IDs) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "select at least one proxy"})
+		return
+	}
+	if err := a.St.AddProviderProxies(id, body.IDs); err != nil {
+		if err == store.ErrProxyUnavailable {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		} else {
+			errJSON(w, err)
+		}
+		return
+	}
+	if err := a.rebuild(); err != nil {
+		errJSON(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 // validProxyIDs dedupes a provider's proxy pool preserving order and checks
@@ -1096,100 +1128,6 @@ func (a *Admin) handleBulkDeleteProxies(w http.ResponseWriter, r *http.Request) 
 		missing = []int64{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": len(doomed), "missing": missing})
-}
-
-// handleCheckProxy verifies the tunnel by issuing one GET through the proxy.
-// Any HTTP response proves the tunnel works (401 from the target is still a
-// working proxy); only connect errors fail. The decrypted URL never leaves
-// the process.
-func (a *Admin) handleCheckProxy(w http.ResponseWriter, r *http.Request) {
-	id, ok := pathID(r, "id")
-	if !ok {
-		http.Error(w, `{"error":"bad id"}`, http.StatusBadRequest)
-		return
-	}
-	var req struct {
-		URL string `json:"url"`
-	}
-	if body, _ := io.ReadAll(io.LimitReader(r.Body, 4096)); len(body) > 0 {
-		if err := json.Unmarshal(body, &req); err != nil {
-			http.Error(w, `{"error":"invalid json"}`, http.StatusBadRequest)
-			return
-		}
-	}
-	target := strings.TrimSpace(req.URL)
-	if target == "" {
-		target = "https://api.openai.com/v1/models"
-	}
-	tu, err := url.Parse(target)
-	if err != nil || tu.Scheme == "" || tu.Host == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid target url"})
-		return
-	}
-	rows, err := a.St.ListProxies()
-	if err != nil {
-		errJSON(w, err)
-		return
-	}
-	var row *store.Proxy
-	for i := range rows {
-		if rows[i].ID == id {
-			row = &rows[i]
-			break
-		}
-	}
-	if row == nil {
-		errJSON(w, store.ErrNotFound)
-		return
-	}
-	raw, err := a.Cipher.Decrypt(row.URLEncrypted)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not decrypt the stored proxy url"})
-		return
-	}
-	// prefer the snapshot's cached client (the same one the hot path uses);
-	// fall back to a fresh build for proxies missing from the snapshot
-	var client *http.Client
-	if snap := a.Mgr.Load(); snap != nil {
-		client = snap.Proxies[id].Client
-	}
-	if client == nil {
-		u, perr := egress.Parse(string(raw))
-		if perr != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "stored proxy url is invalid"})
-			return
-		}
-		client, err = egress.Client(u, row.SkipTLSVerify)
-		if err != nil {
-			errJSON(w, err)
-			return
-		}
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
-	defer cancel()
-	reqUp, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid target url"})
-		return
-	}
-	start := time.Now()
-	resp, err := client.Do(reqUp)
-	latencyMS := time.Since(start).Milliseconds()
-	type checkResult struct {
-		OK        bool   `json:"ok"`
-		Status    int    `json:"status"`
-		Detail    string `json:"detail"`
-		LatencyMS int64  `json:"latency_ms"`
-	}
-	if err != nil {
-		writeJSON(w, http.StatusOK, checkResult{OK: false, Status: 0,
-			Detail: "connect error: " + clip(err.Error(), 160), LatencyMS: latencyMS})
-		return
-	}
-	defer resp.Body.Close()
-	io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
-	writeJSON(w, http.StatusOK, checkResult{OK: true, Status: resp.StatusCode,
-		Detail: resp.Status, LatencyMS: latencyMS})
 }
 
 // ---- models (provider catalog) ----

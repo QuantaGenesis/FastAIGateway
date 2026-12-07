@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"fastgateway/internal/crypto"
+	"fastgateway/internal/proxy"
 )
 
 // playgroundMsgLimit bounds the chat message (the rest of the request is
@@ -54,19 +55,8 @@ type poolStepView struct {
 }
 
 type playgroundAttemptView struct {
-	Provider     string `json:"provider"`
-	Protocol     string `json:"protocol"`
-	Model        string `json:"model"`
-	KeyID        int64  `json:"key_id"`
-	KeyName      string `json:"key_name"`
-	URL          string `json:"url"`
-	RequestBody  string `json:"request_body"`
-	ResponseBody string `json:"response_body,omitempty"`
-	Truncated    bool   `json:"truncated,omitempty"`
-	Err          string `json:"err,omitempty"`
-	Status       int    `json:"status"`
-	TTFBMS       int64  `json:"ttfb_ms"`
-	TotalMS      int64  `json:"total_ms"`
+	proxy.PlaygroundAttempt
+	KeyName string `json:"key_name"`
 }
 
 type playgroundView struct {
@@ -232,12 +222,7 @@ func (a *Admin) handlePlaygroundChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	for _, at := range res.Attempts {
-		v := playgroundAttemptView{
-			Provider: at.Provider, Protocol: at.Protocol, Model: at.Model,
-			KeyID: at.KeyID, URL: at.URL, RequestBody: at.RequestBody,
-			ResponseBody: at.ResponseBody, Truncated: at.Truncated,
-			Err: at.Err, Status: at.Status, TTFBMS: at.TTFBMS, TotalMS: at.TotalMS,
-		}
+		v := playgroundAttemptView{PlaygroundAttempt: at}
 		if k := snap.Keys[at.KeyID]; k != nil {
 			v.KeyName = k.Name
 		}

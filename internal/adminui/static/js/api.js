@@ -5,8 +5,8 @@ window.FG = window.FG || {};
 FG.api = (() => {
   let onUnauthorized = () => {};
 
-  async function request(method, path, body) {
-    const opts = { method, headers: {}, credentials: "same-origin" };
+  async function fetchResponse(method, path, body, signal) {
+    const opts = { method, headers: {}, credentials: "same-origin", signal };
     if (body !== undefined) {
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(body);
@@ -25,6 +25,11 @@ FG.api = (() => {
       } catch (_) { /* non-JSON error body */ }
       throw new ApiError(res.status, msg);
     }
+    return res;
+  }
+
+  async function request(method, path, body) {
+    const res = await fetchResponse(method, path, body);
     const text = await res.text();
     return text ? JSON.parse(text) : null;
   }
@@ -37,6 +42,23 @@ FG.api = (() => {
     setUnauthorizedHandler(fn) { onUnauthorized = fn; },
     get: (p) => request("GET", p),
     post: (p, b) => request("POST", p, b ?? {}),
+    async postLines(path, body, signal, onResult) {
+      const res = await fetchResponse("POST", path, body, signal);
+      const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+      let pending = "";
+      try {
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          const lines = (pending + value).split("\n");
+          pending = lines.pop();
+          for (const line of lines) if (line.trim()) onResult(JSON.parse(line));
+        }
+        if (pending.trim()) onResult(JSON.parse(pending));
+      } finally {
+        reader.releaseLock();
+      }
+    },
     put: (p, b) => request("PUT", p, b),
     del: (p) => request("DELETE", p),
   };

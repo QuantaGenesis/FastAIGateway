@@ -17,6 +17,7 @@ package egress
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -192,6 +193,9 @@ func (d *socks4Dialer) handshake(ctx context.Context, conn net.Conn, host string
 	return nil
 }
 
+// ErrConnectForbidden preserves the HTTP status when a proxy refuses the tunnel.
+var ErrConnectForbidden = errors.New("proxy CONNECT returned 403 Forbidden")
+
 // Client builds an http.Client whose egress goes through the proxy u, with
 // the same transport tuning as the direct-path client in internal/state.
 //
@@ -219,6 +223,12 @@ func Client(u *url.URL, insecure bool) (*http.Client, error) {
 	switch u.Scheme {
 	case "http", "https":
 		t.Proxy = http.ProxyURL(u)
+		t.OnProxyConnectResponse = func(_ context.Context, _ *url.URL, _ *http.Request, res *http.Response) error {
+			if res.StatusCode == http.StatusForbidden {
+				return ErrConnectForbidden
+			}
+			return nil
+		}
 	case "socks5", "socks5h":
 		// SOCKS tunnels at the dial layer, not the HTTP layer: with
 		// Transport.Proxy set the transport would speak HTTP CONNECT

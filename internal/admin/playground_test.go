@@ -162,6 +162,7 @@ type playgroundResp struct {
 	} `json:"pool"`
 	Attempts []struct {
 		Provider     string `json:"provider"`
+		ProxyName    string `json:"proxy_name"`
 		Protocol     string `json:"protocol"`
 		Model        string `json:"model"`
 		KeyID        int64  `json:"key_id"`
@@ -198,7 +199,7 @@ func TestPlaygroundChatRoundTrip(t *testing.T) {
 		t.Fatalf("expected 1 attempt, got %d", len(res.Attempts))
 	}
 	a := res.Attempts[0]
-	if a.Model != "stub-model" || a.Provider != "stub-prov" || a.Protocol != "openai" {
+	if a.Model != "stub-model" || a.Provider != "stub-prov" || a.Protocol != "openai" || a.ProxyName != "" {
 		t.Fatalf("unexpected attempt identity: %+v", a)
 	}
 	if a.KeyID != key1ID || a.KeyName != "main" {
@@ -291,9 +292,16 @@ func TestPlaygroundChatFailoverAndCapture(t *testing.T) {
 	_, _, mux, _ := newPlaygroundAdmin(t)
 
 	// provider A (failing) and provider B (healthy), one model each
-	mkProv := func(name, url string) store.Provider {
+	mkProv := func(name, proxyURL string) store.Provider {
+		// Each stub acts as a forward proxy for an unreachable upstream.
+		proxyRow := doReq(t, mux, "POST", "/proxies",
+			`{"name":"egress-`+name+`","url":"`+proxyURL+`"}`, true, 200)
+		var px store.Proxy
+		if err := json.Unmarshal(proxyRow.Body.Bytes(), &px); err != nil {
+			t.Fatal(err)
+		}
 		pv := doReq(t, mux, "POST", "/providers",
-			`{"name":"`+name+`","base_url":"`+url+`","protocol":"openai"}`, true, 200)
+			`{"name":"`+name+`","base_url":"http://upstream.invalid","protocol":"openai","proxy_ids":[`+strconv.FormatInt(px.ID, 10)+`]}`, true, 200)
 		var p store.Provider
 		if json.Unmarshal(pv.Body.Bytes(), &p) != nil {
 			t.Fatal(pv.Body.String())
@@ -334,7 +342,7 @@ func TestPlaygroundChatFailoverAndCapture(t *testing.T) {
 	if len(res.Attempts) != 2 {
 		t.Fatalf("expected 2 attempts, got %d", len(res.Attempts))
 	}
-	if res.Attempts[0].Model != "model-a" || res.Attempts[0].Status != 500 {
+	if res.Attempts[0].Model != "model-a" || res.Attempts[0].Status != 500 || res.Attempts[0].ProxyName != "egress-bad-prov" {
 		t.Fatalf("first attempt must be the failing step: %+v", res.Attempts[0])
 	}
 	if !strings.Contains(res.Attempts[0].ResponseBody, "stub failure") {
@@ -343,7 +351,7 @@ func TestPlaygroundChatFailoverAndCapture(t *testing.T) {
 	if res.Attempts[0].Err == "" {
 		t.Fatal("failed attempt must record the error")
 	}
-	if res.Attempts[1].Model != "model-b" || res.Attempts[1].Status != 200 {
+	if res.Attempts[1].Model != "model-b" || res.Attempts[1].Status != 200 || res.Attempts[1].ProxyName != "egress-good-prov" {
 		t.Fatalf("second attempt must succeed: %+v", res.Attempts[1])
 	}
 }

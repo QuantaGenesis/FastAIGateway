@@ -452,9 +452,10 @@ func (g *Gateway) upstreamCall(ri *reqInfo, step *state.Step, key *state.Key) ro
 		target += "?" + ri.r.URL.RawQuery
 	}
 	// playground capture: record the exact request this attempt sends
+	var debugAttempt *DebugAttempt
 	var dbgDone func(route.AttemptResult, []byte)
 	if ri.debug != nil {
-		ri.debug.Begin(p.Name, p.Protocol, step.Model.Name, key.ID, target, upBody)
+		debugAttempt = ri.debug.Begin(p.Name, p.Protocol, step.Model.Name, key.ID, target, upBody)
 		dbgDone = func(res route.AttemptResult, raw []byte) {
 			if len(raw) > 0 {
 				ri.debug.CaptureResponse(raw)
@@ -496,6 +497,9 @@ func (g *Gateway) upstreamCall(ri *reqInfo, step *state.Step, key *state.Key) ro
 			dbgDone(res, nil)
 		}
 		return res
+	}
+	if debugAttempt != nil && px != nil {
+		debugAttempt.ProxyName = px.Name
 	}
 	resp, err := client.Do(req)
 	if err != nil {

@@ -229,11 +229,13 @@ only the username as the handshake userid.
 | `PUT /admin/api/proxies/{id}` | update; omitted `url` keeps the stored secret |
 | `DELETE /admin/api/proxies/{id}` | delete + scrub from all `providers.proxy_ids` |
 | `POST /admin/api/proxies/{id}/check` | connectivity test through the proxy |
+| `POST /admin/api/proxies/bulk-check` | check selected `ids` against an optional `url` and stream one JSON result per line |
+| `POST /admin/api/providers/{id}/proxies` | append selected `proxy_ids` to the provider pool in order, skipping existing members |
 
-The UI builds bulk operations on these: **Test all** reuses the per-proxy
-check endpoint with a small client-side worker pool (live per-row verdicts,
-cancellable), the results strip offers one-click removal of the failed rows
-via `bulk-delete`, row checkboxes drive check/delete of arbitrary subsets,
+**Test all** and **Check selected** send one batch request. Up to eight server
+workers probe registered proxies concurrently and stream results in completion
+order. Disconnecting cancels the batch. The results strip offers removal of
+failed rows via `bulk-delete`. Row checkboxes select subsets to check or delete,
 and **Clear all** bulk-deletes every id. Client API keys get the matching
 `POST /admin/api/endpoint-keys/bulk-delete` and a multi-select delete bar.
 
@@ -242,10 +244,11 @@ and **Clear all** bulk-deletes every id. Client API keys get the matching
   proxying automatically because they all use the provider's client — the
   pool pick lives in one place (`upstreamCall`), so egress is consistent
   across inference, key checks, and model discovery.
-- The check endpoint issues a GET (default target `https://api.openai.com/v1/models`,
-  overridable) through the proxy: any HTTP status proves the tunnel; a
-  connect error fails it. Latency is reported. The decrypted URL never
-  leaves the process.
+- The check endpoint issues a GET through the proxy. An optional JSON `url`
+  selects an HTTP or HTTPS target and defaults to `https://api.openai.com/v1/models`.
+  Connection errors and HTTP 403 from either the target or the proxy's CONNECT
+  response fail the check. Other target statuses retain their connectivity
+  verdict. Each result includes the status and latency.
 - Proxies appear in `/admin/api/health` alongside keys.
 
 ## 7. Security properties
