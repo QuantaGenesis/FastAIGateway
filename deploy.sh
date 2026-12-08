@@ -279,23 +279,61 @@ native_ready() (
     case "$host" in 0.0.0.0) host=127.0.0.1;; ::) host=::1;; esac
     curl --noproxy '*' -fsS --max-time 2 "http://$(endpoint "$host" "$listen_port")/admin" >/dev/null 2>&1
 )
+# Consume stdout/stderr as bytes. dd writes short pipe reads immediately,
+# including the first-boot password, and never buffers a whole line.
+native_log() (
+    file=$1
+    limit=5242880
+    # A private probe and the public listener can write to this release in succession.
+    exec 8>"$file.lock" || exit 1
+    flock -x 8 || exit 1
+    size=$(wc -c < "$file") || exit 1
+    if [ "$size" -gt "$limit" ]; then
+        # A stopped installation may have an oversized log from an older installer.
+        tail -c "$limit" "$file" > "$file.tmp" && mv -f "$file.tmp" "$file" || exit 1
+        size=$limit
+    fi
+    while :; do
+        if [ "$size" -eq "$limit" ]; then
+            mv -f "$file" "$file.1" || exit 1
+            size=0
+        fi
+        space=$((limit - size))
+        block=65536
+        if [ "$space" -lt "$block" ]; then block=$space; fi
+        dd bs="$block" count="$((space / block))" >> "$file" 2>/dev/null || exit 1
+        next=$(wc -c < "$file") || exit 1
+        [ "$next" -gt "$size" ] || exit 0
+        size=$next
+    done
+)
+
 native_start() (
     release=$1; host=$2; listen_port=$3
     cd "$release/data" || exit 1
     address=$(endpoint "$host" "$listen_port")
     # Close the deploy lock in the daemon. Record its PID before exec so a
     # subsequent run can recover even if the installer is interrupted.
-    # shellcheck disable=SC2016
-    FASTGATEWAY_LISTEN=$address FASTGATEWAY_DB="$release/data/fastgateway.db" FASTGATEWAY_ADMIN_PASSWORD=${4:-} \
-        setsid nohup sh -ec '
-            unset FASTGATEWAY_MASTER_KEY
-            if [ -f "$1/key-env" ]; then
-                FASTGATEWAY_MASTER_KEY=$(cat "$1/key-env")
-                export FASTGATEWAY_MASTER_KEY
-            fi
-            echo "$$" > "$1/pid"
-            exec "$1/fastgateway" -config config.yaml' sh "$release" \
-        </dev/null >>"$release/gateway.log" 2>&1 9>&- &
+    : >> "$release/gateway.log" || exit 1
+    (
+        trap '' HUP
+        # shellcheck disable=SC2016
+        FASTGATEWAY_LISTEN=$address FASTGATEWAY_DB="$release/data/fastgateway.db" FASTGATEWAY_ADMIN_PASSWORD=${4:-} \
+            setsid nohup sh -ec '
+                unset FASTGATEWAY_MASTER_KEY
+                if [ -f "$1/key-env" ]; then
+                    FASTGATEWAY_MASTER_KEY=$(cat "$1/key-env")
+                    export FASTGATEWAY_MASTER_KEY
+                fi
+                echo "$$" > "$1/pid"
+                exec "$1/fastgateway" -config config.yaml' sh "$release" 2>&1 |
+            while ! native_log "$release/gateway.log"; do
+                # Keep the pipe open on a disk error. Retry on further output
+                # and leave on EOF when the gateway stops.
+                discarded=$(dd bs=65536 count=1 2>/dev/null | wc -c)
+                [ "$discarded" -gt 0 ] || break
+            done
+    ) </dev/null >/dev/null 2>&1 9>&- &
     child=$!
     n=0
     while kill -0 "$child" 2>/dev/null && [ "$n" -lt "$wait_seconds" ]; do
@@ -509,6 +547,7 @@ case "$mode" in
     docker)
         command -v docker >/dev/null || die "Missing docker"
         docker info --format '{{.OSType}}' | grep -qx linux || die "A running Linux Docker engine is required"
+        logging_driver=$(docker info --format '{{.LoggingDriver}}') || die "Cannot read the Docker logging driver"
         recover || die "Recovery incomplete. Keep $home_dir/pending and rerun after fixing the Docker error."
         ;;
     *) die "Unknown deployment mode: $mode" ;;
@@ -779,6 +818,9 @@ fi
 
 start_gateway() {
     instance=$1; shift
+    case "$logging_driver" in
+        json-file|local) set -- --log-driver "$logging_driver" --log-opt max-size=5m --log-opt max-file=2 "$@";;
+    esac
     docker run -d --name "$instance" "$@" --user "$user" --workdir /app \
         --label io.fastgateway.deployer=standalone --label "io.fastgateway.generation=$dir" \
         --mount "type=bind,src=$dir/data,dst=/app" --env-file "$dir/gateway.env" \
@@ -803,7 +845,7 @@ if [ -n "$source_dir" ] || [ -n "$bootstrap_password" ]; then
         start_gateway "$trial" --network none >/dev/null
     fi
     if ! healthy "$trial"; then
-        docker logs "$trial" > "$dir/probe.log" 2>&1
+        docker logs --tail 200 "$trial" 2>&1 | tail -c 65536 > "$dir/probe.log"
         die "Migration or private health check failed. See $dir/probe.log"
     fi
     docker stop -t 45 "$trial" >/dev/null

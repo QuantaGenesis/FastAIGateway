@@ -11,6 +11,7 @@ import (
 
 	"fastgateway/internal/route"
 	"fastgateway/internal/state"
+	"fastgateway/internal/store"
 )
 
 // A configured fallback should cost the same regardless of the prompt size.
@@ -31,6 +32,32 @@ func BenchmarkPrepareMixedRoute(b *testing.B) {
 }
 
 type benchmarkWriter struct{ http.ResponseWriter }
+
+// Exercise the public handler, including upstream I/O and usage accounting.
+func BenchmarkGatewayCachedCompletion(b *testing.B) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1000,"prompt_tokens_details":{"cached_tokens":900},"completion_tokens":10}}`)
+	}))
+	b.Cleanup(up.Close)
+	h := newHarness(b)
+	p := h.addProvider("bench", up.URL, "openai", "upstream")
+	m := h.addModel("model", p.ID)
+	h.addCombo("bench", "chat", "failover", store.ComboStep{ProviderID: p.ID, ModelID: m.ID})
+	key := h.addEndpoint("client", 0, 0, 0)
+	mux := http.NewServeMux()
+	h.gw.Register(mux)
+	b.ReportAllocs()
+	for b.Loop() {
+		req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"chat","messages":[]}`))
+		req.Header.Set("Authorization", "Bearer "+key)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			b.Fatal(w.Code, w.Body.String())
+		}
+	}
+}
 
 func (w benchmarkWriter) Write(b []byte) (int, error) { return len(b), nil }
 func (w benchmarkWriter) Flush()                      {}

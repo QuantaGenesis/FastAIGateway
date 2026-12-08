@@ -67,7 +67,7 @@ func (s *Store) SetAdminPasswordHash(hash string) error {
 // ---- providers ----
 
 func (s *Store) ListProviders() ([]Provider, error) {
-	rows, err := s.db.Query(`SELECT id,name,base_url,protocol,auth_header,extra_headers,enabled,created_at,max_inflight,proxy_ids FROM providers ORDER BY id`)
+	rows, err := s.db.Query(`SELECT id,name,base_url,protocol,auth_header,extra_headers,enabled,created_at,max_inflight,proxy_ids,proxy_pool_blocked FROM providers ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -76,7 +76,7 @@ func (s *Store) ListProviders() ([]Provider, error) {
 	for rows.Next() {
 		var p Provider
 		var hdrs, proxyIDs string
-		if err := rows.Scan(&p.ID, &p.Name, &p.BaseURL, &p.Protocol, &p.AuthHeader, &hdrs, &p.Enabled, &p.CreatedAt, &p.MaxInflight, &proxyIDs); err != nil {
+		if err := rows.Scan(&p.ID, &p.Name, &p.BaseURL, &p.Protocol, &p.AuthHeader, &hdrs, &p.Enabled, &p.CreatedAt, &p.MaxInflight, &proxyIDs, &p.ProxyPoolBlocked); err != nil {
 			return nil, err
 		}
 		p.ExtraHeaders = decodeHeaders(hdrs)
@@ -88,28 +88,41 @@ func (s *Store) ListProviders() ([]Provider, error) {
 
 func (s *Store) CreateProvider(p *Provider) error {
 	hdrs, _ := json.Marshal(p.ExtraHeaders)
+	pool := encodeIDList(p.ProxyIDs)
 	res, err := s.db.Exec(`INSERT INTO providers(name,base_url,protocol,auth_header,extra_headers,enabled,created_at,max_inflight,proxy_ids)
-		VALUES(?,?,?,?,?,?,?,?,?)`, p.Name, p.BaseURL, p.Protocol, p.AuthHeader, string(hdrs), p.Enabled, now(), p.MaxInflight, encodeIDList(p.ProxyIDs))
+		SELECT ?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT value FROM json_each(?) EXCEPT SELECT id FROM proxies)`,
+		p.Name, p.BaseURL, p.Protocol, p.AuthHeader, string(hdrs), p.Enabled, now(), p.MaxInflight, pool, pool)
 	if err != nil {
 		return err
 	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrProxyUnavailable
+	}
 	p.ID, _ = res.LastInsertId()
 	p.CreatedAt = now()
+	p.ProxyPoolBlocked = false
 	return nil
 }
 
 func (s *Store) UpdateProvider(p *Provider) error {
 	hdrs, _ := json.Marshal(p.ExtraHeaders)
-	res, err := s.db.Exec(`UPDATE providers SET name=?,base_url=?,protocol=?,auth_header=?,extra_headers=?,enabled=?,max_inflight=?,proxy_ids=? WHERE id=?`,
-		p.Name, p.BaseURL, p.Protocol, p.AuthHeader, string(hdrs), p.Enabled, p.MaxInflight, encodeIDList(p.ProxyIDs), p.ID)
-	if err != nil {
+	pool := encodeIDList(p.ProxyIDs)
+	err := s.db.QueryRow(`UPDATE providers SET name=?,base_url=?,protocol=?,auth_header=?,extra_headers=?,enabled=?,max_inflight=?,proxy_ids=?,
+		proxy_pool_blocked=CASE WHEN ?='[]' THEN proxy_pool_blocked ELSE 0 END
+		WHERE id=? AND NOT EXISTS (SELECT value FROM json_each(?) EXCEPT SELECT id FROM proxies)
+		RETURNING proxy_pool_blocked`,
+		p.Name, p.BaseURL, p.Protocol, p.AuthHeader, string(hdrs), p.Enabled, p.MaxInflight, pool, pool, p.ID, pool).Scan(&p.ProxyPoolBlocked)
+	if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return ErrNotFound
+	var exists bool
+	if err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM providers WHERE id=?)", p.ID).Scan(&exists); err != nil {
+		return err
 	}
-	return nil
+	if exists {
+		return ErrProxyUnavailable
+	}
+	return ErrNotFound
 }
 
 func (s *Store) DeleteProvider(id int64) error {
@@ -163,13 +176,13 @@ func (s *Store) AddProviderProxies(id int64, ids []int64) error {
 		if unavailable {
 			return ErrProxyUnavailable
 		}
-		_, err = tx.Exec("UPDATE providers SET proxy_ids=? WHERE id=?", encodeIDList(pool), id)
+		_, err = tx.Exec("UPDATE providers SET proxy_ids=?,proxy_pool_blocked=0 WHERE id=?", encodeIDList(pool), id)
 		return err
 	})
 }
 
 func (s *Store) ClearProviderProxies(id int64) error {
-	res, err := s.db.Exec("UPDATE providers SET proxy_ids='[]' WHERE id=?", id)
+	res, err := s.db.Exec("UPDATE providers SET proxy_ids='[]',proxy_pool_blocked=0 WHERE id=?", id)
 	if err != nil {
 		return err
 	}
@@ -340,14 +353,21 @@ func (s *Store) ListProxies() ([]Proxy, error) {
 }
 
 func (s *Store) CreateProxy(p *Proxy) error {
-	res, err := s.db.Exec(`INSERT INTO proxies(name,scheme,host,url_encrypted,skip_tls_verify,enabled,created_at)
-		VALUES(?,?,?,?,?,?,?)`, p.Name, p.Scheme, p.Host, p.URLEncrypted, p.SkipTLSVerify, p.Enabled, now())
-	if err != nil {
+	// A stale admin page can still reference the highest ID after auto-deletion.
+	created := now()
+	var id int64
+	err := s.tx(func(tx *sql.Tx) error {
+		if err := tx.QueryRow("UPDATE proxy_sequence SET last_id=last_id+1 WHERE id=1 RETURNING last_id").Scan(&id); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`INSERT INTO proxies(id,name,scheme,host,url_encrypted,skip_tls_verify,enabled,created_at)
+			VALUES(?,?,?,?,?,?,?,?)`, id, p.Name, p.Scheme, p.Host, p.URLEncrypted, p.SkipTLSVerify, p.Enabled, created)
 		return err
+	})
+	if err == nil {
+		p.ID, p.CreatedAt = id, created
 	}
-	p.ID, _ = res.LastInsertId()
-	p.CreatedAt = now()
-	return nil
+	return err
 }
 
 // UpdateProxy keeps the stored secret when URLEncrypted is nil (an edit that
@@ -375,12 +395,11 @@ func (s *Store) UpdateProxy(p *Proxy) error {
 }
 
 func (s *Store) DeleteProxy(id int64) error {
-	res, err := s.db.Exec(`DELETE FROM proxies WHERE id=?`, id)
+	deleted, err := s.DeleteProxiesByIDs([]int64{id})
 	if err != nil {
 		return err
 	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
+	if len(deleted) == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -414,14 +433,17 @@ func (s *Store) deleteByIDs(table string, ids []int64) (int64, error) {
 	return total, err
 }
 
-// DeleteProxiesByIDs bulk-removes proxies. Provider pools still referencing
-// them are scrubbed by the admin layer; unknown ids at snapshot-build time
-// are ignored either way.
-func (s *Store) DeleteProxiesByIDs(ids []int64) (int64, error) {
-	if len(ids) == 0 {
-		return 0, nil
+func (s *Store) DeleteProxiesByIDs(ids []int64) ([]int64, error) {
+	var deleted []int64
+	err := s.tx(func(tx *sql.Tx) error {
+		var err error
+		deleted, err = deleteProxies(tx, ids, false)
+		return err
+	})
+	if err != nil {
+		return nil, err
 	}
-	return s.deleteByIDs("proxies", ids)
+	return deleted, nil
 }
 
 // ---- models (provider catalog) ----
@@ -757,18 +779,19 @@ func (s *Store) UpsertUsage(rows []UsageMinute) error {
 		return nil
 	}
 	return s.tx(func(tx *sql.Tx) error {
-		stmt, err := tx.Prepare(`INSERT INTO usage_minutes(minute,endpoint_key_id,combo_id,model_id,requests,errors,input_tokens,output_tokens,cost)
-			VALUES(?,?,?,?,?,?,?,?,?)
+		stmt, err := tx.Prepare(`INSERT INTO usage_minutes(minute,endpoint_key_id,combo_id,model_id,requests,errors,input_tokens,output_tokens,cost,cache_read_tokens,cache_write_tokens)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?)
 			ON CONFLICT(minute,endpoint_key_id,combo_id,model_id) DO UPDATE SET
 			requests=requests+excluded.requests, errors=errors+excluded.errors,
 			input_tokens=input_tokens+excluded.input_tokens, output_tokens=output_tokens+excluded.output_tokens,
-			cost=cost+excluded.cost`)
+			cost=cost+excluded.cost, cache_read_tokens=cache_read_tokens+excluded.cache_read_tokens,
+			cache_write_tokens=cache_write_tokens+excluded.cache_write_tokens`)
 		if err != nil {
 			return err
 		}
 		defer stmt.Close()
 		for _, u := range rows {
-			if _, err := stmt.Exec(u.Minute, u.EndpointID, u.ComboID, u.ModelID, u.Requests, u.Errors, u.InputTokens, u.OutputTokens, u.Cost); err != nil {
+			if _, err := stmt.Exec(u.Minute, u.EndpointID, u.ComboID, u.ModelID, u.Requests, u.Errors, u.InputTokens, u.OutputTokens, u.Cost, u.CacheReadTokens, u.CacheWriteTokens); err != nil {
 				return err
 			}
 		}
@@ -778,16 +801,18 @@ func (s *Store) UpsertUsage(rows []UsageMinute) error {
 
 // QueryUsage returns per-minute aggregate rows over [from, to] minutes.
 type UsageRow struct {
-	Minute       int64   `json:"minute"`
-	Requests     int64   `json:"requests"`
-	Errors       int64   `json:"errors"`
-	InputTokens  int64   `json:"input_tokens"`
-	OutputTokens int64   `json:"output_tokens"`
-	Cost         float64 `json:"cost"`
+	Minute           int64   `json:"minute"`
+	Requests         int64   `json:"requests"`
+	Errors           int64   `json:"errors"`
+	InputTokens      int64   `json:"input_tokens"`
+	OutputTokens     int64   `json:"output_tokens"`
+	CacheReadTokens  int64   `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens int64   `json:"cache_write_tokens,omitempty"`
+	Cost             float64 `json:"cost"`
 }
 
 func (s *Store) QueryUsage(fromMinute, toMinute int64) ([]UsageRow, error) {
-	rows, err := s.db.Query(`SELECT minute,SUM(requests),SUM(errors),SUM(input_tokens),SUM(output_tokens),SUM(cost)
+	rows, err := s.db.Query(`SELECT minute,SUM(requests),SUM(errors),SUM(input_tokens),SUM(output_tokens),SUM(cost),SUM(cache_read_tokens),SUM(cache_write_tokens)
 		FROM usage_minutes WHERE minute>=? AND minute<=? GROUP BY minute ORDER BY minute`, fromMinute, toMinute)
 	if err != nil {
 		return nil, err
@@ -796,7 +821,7 @@ func (s *Store) QueryUsage(fromMinute, toMinute int64) ([]UsageRow, error) {
 	out := []UsageRow{}
 	for rows.Next() {
 		var r UsageRow
-		if err := rows.Scan(&r.Minute, &r.Requests, &r.Errors, &r.InputTokens, &r.OutputTokens, &r.Cost); err != nil {
+		if err := rows.Scan(&r.Minute, &r.Requests, &r.Errors, &r.InputTokens, &r.OutputTokens, &r.Cost, &r.CacheReadTokens, &r.CacheWriteTokens); err != nil {
 			return nil, err
 		}
 		out = append(out, r)

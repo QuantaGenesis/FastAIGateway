@@ -141,6 +141,7 @@ func (a *Admin) Register(mux *http.ServeMux) {
 	auth("GET /admin/api/providers/{id}", a.handleGetProvider)
 	auth("POST /admin/api/providers/{id}/proxies", a.handleAddProviderProxies)
 	auth("DELETE /admin/api/providers/{id}/proxies", a.handleClearProviderProxies)
+	auth("POST /admin/api/providers/{id}/direct", a.handleAllowDirectEgress)
 	auth("PUT /admin/api/providers/{id}", a.handleUpdateProvider)
 	auth("DELETE /admin/api/providers/{id}", a.handleDeleteProvider)
 	auth("POST /admin/api/providers/{id}/keys", a.handleAddKeys)
@@ -150,6 +151,8 @@ func (a *Admin) Register(mux *http.ServeMux) {
 	auth("DELETE /admin/api/providers/{id}/keys/{kid}", a.handleDeleteKey)
 	auth("POST /admin/api/providers/{id}/models/fetch", a.handleFetchModels)
 	auth("GET /admin/api/proxies", a.handleListProxies)
+	auth("GET /admin/api/proxies/auto-delete", a.handleGetProxyAutoDelete)
+	auth("PUT /admin/api/proxies/auto-delete", a.handleSetProxyAutoDelete)
 	auth("POST /admin/api/proxies", a.handleCreateProxy)
 	auth("POST /admin/api/proxies/bulk", a.handleBulkCreateProxies)
 	auth("POST /admin/api/proxies/bulk-check", a.handleBulkCheckProxies)
@@ -202,6 +205,8 @@ func errJSON(w http.ResponseWriter, err error) {
 	code := http.StatusInternalServerError
 	if err == store.ErrNotFound {
 		code = http.StatusNotFound
+	} else if err == store.ErrPoolNotEmpty || err == store.ErrProxyUnavailable {
+		code = http.StatusConflict
 	}
 	http.Error(w, `{"error":"`+err.Error()+`"}`, code)
 }
@@ -1047,32 +1052,6 @@ func (a *Admin) handleUpdateProxy(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-// scrubProxyIDs removes the given ids from every provider pool. Unknown ids
-// are ignored at snapshot-build time anyway, but keeping the config clean
-// avoids surprises. Best-effort: a provider that fails to update is skipped
-// so one bad row cannot block proxy deletion.
-func (a *Admin) scrubProxyIDs(ids map[int64]bool) {
-	provs, err := a.St.ListProviders()
-	if err != nil {
-		return
-	}
-	for _, p := range provs {
-		kept := make([]int64, 0, len(p.ProxyIDs))
-		removed := false
-		for _, pid := range p.ProxyIDs {
-			if ids[pid] {
-				removed = true
-				continue
-			}
-			kept = append(kept, pid)
-		}
-		if removed {
-			p.ProxyIDs = kept
-			a.St.UpdateProvider(&p)
-		}
-	}
-}
-
 func (a *Admin) handleDeleteProxy(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r, "id")
 	if !ok {
@@ -1083,7 +1062,6 @@ func (a *Admin) handleDeleteProxy(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, err)
 		return
 	}
-	a.scrubProxyIDs(map[int64]bool{id: true})
 	if err := a.rebuild(); err != nil {
 		errJSON(w, err)
 		return
@@ -1105,47 +1083,29 @@ func (a *Admin) handleBulkDeleteProxies(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "ids required"})
 		return
 	}
-	rows, err := a.St.ListProxies()
+	deleted, err := a.St.DeleteProxiesByIDs(req.IDs)
 	if err != nil {
 		errJSON(w, err)
 		return
 	}
-	exist := make(map[int64]bool, len(rows))
-	for _, row := range rows {
-		exist[row.ID] = true
-	}
-	doomed := make(map[int64]bool, len(req.IDs))
-	var missing []int64
-	for _, id := range req.IDs {
-		if doomed[id] {
-			continue // duplicate ids in the request count once
-		}
-		if exist[id] {
-			doomed[id] = true
-		} else {
-			missing = append(missing, id)
-		}
-	}
-	if len(doomed) > 0 {
-		ids := make([]int64, 0, len(doomed))
-		for id := range doomed {
-			ids = append(ids, id)
-		}
-		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-		if _, err := a.St.DeleteProxiesByIDs(ids); err != nil {
-			errJSON(w, err)
-			return
-		}
-		a.scrubProxyIDs(doomed)
+	if len(deleted) > 0 {
 		if err := a.rebuild(); err != nil {
 			errJSON(w, err)
 			return
 		}
 	}
-	if missing == nil {
-		missing = []int64{}
+	seen := make(map[int64]bool, len(req.IDs))
+	for _, id := range deleted {
+		seen[id] = true
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": len(doomed), "missing": missing})
+	missing := []int64{}
+	for _, id := range req.IDs {
+		if !seen[id] {
+			missing = append(missing, id)
+			seen[id] = true
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": len(deleted), "missing": missing})
 }
 
 // ---- models (provider catalog) ----
@@ -1938,6 +1898,8 @@ func (a *Admin) writeStats(w http.ResponseWriter, r *http.Request) {
 		row.Errors += b.Errors
 		row.InputTokens += b.InTokens
 		row.OutputTokens += b.OutTokens
+		row.CacheReadTokens += b.CacheReadTokens
+		row.CacheWriteTokens += b.CacheWriteTokens
 		row.Cost += b.Cost
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Minute < rows[j].Minute })
@@ -2023,6 +1985,8 @@ func (a *Admin) writeStats(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
+		"from_minute": from / 60,
+		"to_minute":   now / 60,
 		"minutes":     rows,
 		"by_model":    modelsOut,
 		"by_provider": byProvider,

@@ -223,6 +223,8 @@ only the username as the handshake userid.
 | Route | Purpose |
 |---|---|
 | `GET /admin/api/proxies` | list with health (calls, errors, cooldown) |
+| `GET /admin/api/proxies/auto-delete` | read the saved automatic removal policy |
+| `PUT /admin/api/proxies/auto-delete` | save `{enabled, min_success_percent}` (integer 0–100) |
 | `POST /admin/api/proxies` | create `{name, url, enabled?}` |
 | `POST /admin/api/proxies/bulk` | import a pasted list `{urls, skip_tls_verify}` |
 | `POST /admin/api/proxies/bulk-delete` | delete `{ids}` in one transaction, scrub pools, one rebuild; unknown ids reported as `missing` |
@@ -232,6 +234,7 @@ only the username as the handshake userid.
 | `POST /admin/api/proxies/bulk-check` | check selected `ids` against an optional `url` and stream one JSON result per line |
 | `POST /admin/api/providers/{id}/proxies` | append selected `proxy_ids` to the provider pool in order, skipping existing members |
 | `DELETE /admin/api/providers/{id}/proxies` | clear this provider’s pool and switch it to direct egress |
+| `POST /admin/api/providers/{id}/direct` | explicitly allow direct egress for an empty pool after automatic deletion |
 
 **Test all** and **Check selected** send one batch request. Up to eight server
 workers probe registered proxies concurrently and stream results in completion

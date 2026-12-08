@@ -44,6 +44,98 @@ func TestPasswordChangeRequiresExistingAccountAndPreservesSchema(t *testing.T) {
 	}
 }
 
+func TestUsageCacheMigration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	legacy := &Store{db: db}
+	if err := legacy.tx(migrateLegacySchema); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`PRAGMA user_version=1;
+		INSERT INTO usage_minutes(minute, endpoint_key_id, combo_id, model_id, requests, errors, input_tokens, output_tokens, cost)
+		VALUES(10, 1, 1, 1, 2, 0, 42, 7, 0.5)`); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	// The upgrade can land in a minute with existing usage.
+	if err := s.UpsertUsage([]UsageMinute{{Minute: 10, EndpointID: 1, ComboID: 1, ModelID: 1,
+		Requests: 1, InputTokens: 15, OutputTokens: 2, CacheReadTokens: 8, CacheWriteTokens: 3}}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := s.QueryUsage(10, 10)
+	want := UsageRow{Minute: 10, Requests: 3, InputTokens: 57, OutputTokens: 9, Cost: 0.5, CacheReadTokens: 8, CacheWriteTokens: 3}
+	if err != nil || len(rows) != 1 || rows[0] != want {
+		t.Fatalf("after upgrade: %+v, %v", rows, err)
+	}
+}
+
+func TestProxyAutoDeleteUpgradeAndReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "proxies.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := &Store{db: db}
+	for _, migrate := range migrations[:2] {
+		if err := legacy.tx(migrate); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err = db.Exec(`PRAGMA user_version=2;
+		INSERT INTO proxies(id,name,scheme,host,url_encrypted,created_at) VALUES(17,'old','http','localhost',x'01',0);
+		INSERT INTO providers(name,base_url,protocol,created_at,proxy_ids) VALUES('provider','http://localhost','openai',0,'[17]')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	rule, err := st.ProxyAutoDelete()
+	if err != nil || rule.Enabled || rule.MinSuccessPercent != 60 {
+		t.Fatalf("upgrade settings: %+v, %v", rule, err)
+	}
+	rule = ProxyAutoDelete{Enabled: true, MinSuccessPercent: 75}
+	if err := st.SetProxyAutoDelete(rule); err != nil {
+		t.Fatal(err)
+	}
+	n, err := st.PruneProxies(func(int64, []byte, bool) (int64, int64) { return 101, 70 })
+	if err != nil || n != 1 {
+		t.Fatalf("cleanup after upgrade: %d, %v", n, err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if got, err := reopened.ProxyAutoDelete(); err != nil || got != rule {
+		t.Fatalf("settings after restart: %+v, %v", got, err)
+	}
+	ps, err := reopened.ListProviders()
+	if err != nil || len(ps) != 1 || !ps[0].ProxyPoolBlocked || len(ps[0].ProxyIDs) != 0 {
+		t.Fatalf("provider after restart: %+v, %v", ps, err)
+	}
+	replacement := Proxy{Name: "new", Scheme: "http", Host: "localhost", URLEncrypted: []byte{2}, Enabled: true}
+	if err := reopened.CreateProxy(&replacement); err != nil || replacement.ID <= 17 {
+		t.Fatalf("replacement ID after restart: %d, %v", replacement.ID, err)
+	}
+}
+
 func TestV2ConfigDefaultsAndReopen(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "v2.db")
 	s, err := Open(path)

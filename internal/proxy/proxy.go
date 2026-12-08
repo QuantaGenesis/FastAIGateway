@@ -359,10 +359,10 @@ func (g *Gateway) prepareCandidates(ri *reqInfo, rc *route.ReqCtx) string {
 func (g *Gateway) recordUsage(ri *reqInfo, s *state.Step, c tokens.Counts, isErr, tokensOnly bool) {
 	var cost float64
 	var modelID int64
+	read, write := c.CacheSplit()
 	if s != nil {
 		m := s.Model
 		modelID = m.ID
-		read, write := c.CacheSplit()
 		readPrice, writePrice := m.InputPrice, m.InputPrice
 		if m.CacheReadPrice != nil {
 			readPrice = *m.CacheReadPrice
@@ -375,7 +375,8 @@ func (g *Gateway) recordUsage(ri *reqInfo, s *state.Step, c tokens.Counts, isErr
 	}
 	g.Usage.Push(usage.Record{
 		EndpointID: ri.ep.ID, ComboID: ri.combo.ID, ModelID: modelID,
-		TokensOnly: tokensOnly, Err: isErr, InTokens: c.Input, OutTokens: c.Output, Cost: cost,
+		TokensOnly: tokensOnly, Err: isErr, InTokens: c.Input, OutTokens: c.Output,
+		CacheReadTokens: read, CacheWriteTokens: write, Cost: cost,
 	})
 }
 

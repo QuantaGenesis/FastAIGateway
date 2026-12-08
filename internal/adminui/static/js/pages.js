@@ -62,7 +62,7 @@
       const gen = FG.renderGen;
       const root = h("div", null, h("div", { class: "loading-block" }, h("span", { class: "spinner" })));
       let range = "24h";
-      let metric = "requests"; // requests | tokens | errors
+      let metric = "tokens"; // requests | tokens | errors
       let recentFilter = "all"; // all | errors
       let auto = FG._dashAuto !== undefined ? FG._dashAuto : true;
       const cache = { stats: null, health: null, recent: null, updated: "" };
@@ -80,6 +80,42 @@
           h("div", { class: "k-label" }, label),
           h("div", { class: "k-value" + (variant === "err" ? " err" : variant === "ok" ? " ok" : "") }, value),
           sub ? h("div", { class: "k-sub" }, sub) : null);
+
+      const tokenTypes = [
+        { label: "Other input", color: "#7daffa", count: (b) => b.i - b.read - b.write },
+        { label: "Cache read", color: "#55c9a1", count: (b) => b.read },
+        { label: "Cache write", color: "#e8ad59", count: (b) => b.write },
+        { label: "Output", color: "#b39bf4", count: (b) => b.o },
+      ];
+      const emptyBucket = () => ({ r: 0, e: 0, i: 0, o: 0, read: 0, write: 0 });
+      const addMinute = (b, m) => {
+        b.r += m.requests;
+        b.e += m.errors;
+        b.i += m.input_tokens;
+        b.o += m.output_tokens;
+        b.read += m.cache_read_tokens || 0;
+        b.write += m.cache_write_tokens || 0;
+      };
+      const tokenCount = (n) => h("span", { title: n.toLocaleString() + " tokens" }, FG.fmt(n));
+      const swatch = (color) => h("span", { class: "legend-swatch", style: { background: color } });
+      const tokenCard = (b) => {
+        const total = b.i + b.o;
+        const rate = b.i && (b.read || b.write)
+          ? (100 * b.read / b.i).toLocaleString(undefined, { maximumFractionDigits: 1 }) + "%" : "—";
+        return h("section", { class: "card token-card", "aria-label": "Token usage" },
+          h("div", { class: "token-head" },
+            h("div", null, h("h3", null, "Token usage"),
+              h("div", { class: "token-total" }, tokenCount(total)),
+              h("div", { class: "small muted" }, tokenCount(b.i), " input · ", tokenCount(b.o), " output")),
+            h("div", { class: "token-rate", title: "Reported cache-read tokens divided by all input tokens in this range" },
+              h("span", null, rate), h("div", { class: "small muted" }, "of input read from cache"))),
+          h("div", { class: "token-track", "aria-hidden": "true" },
+            total ? tokenTypes.map(({ color, count }) => h("span", { style: { width: (100 * count(b) / total) + "%", background: color } })) : null),
+          h("div", { class: "token-legend" }, tokenTypes.map(({ label, color, count }) =>
+            h("div", null, h("span", { class: "legend-item small muted" }, swatch(color), label),
+              h("strong", null, tokenCount(count(b)))))),
+          b.i && !b.read && !b.write ? h("p", { class: "small muted token-note" }, "No cache tokens reported in this range.") : null);
+      };
 
       const metricSeg = () =>
         h("div", { class: "seg" },
@@ -100,23 +136,13 @@
               h("div", { class: "side" }, metricSeg())),
             wrap);
         }
-        const byMin = new Map(minutes.map((m) => [m.minute, m]));
-        const nowMin = Math.floor(Date.now() / 60000);
-        const series = [];
-        for (let t = nowMin - rangeMin() + 1; t <= nowMin; t++) {
-          const m = byMin.get(t);
-          series.push(m ? { r: m.requests, e: m.errors, i: m.input_tokens, o: m.output_tokens }
-                        : { r: 0, e: 0, i: 0, o: 0 });
-        }
-        const target = 96;
-        const bs = Math.max(1, Math.ceil(series.length / target));
-        const buckets = [];
-        for (let i = 0; i < series.length; i += bs) {
-          const b = { r: 0, e: 0, i: 0, o: 0, startMin: nowMin - rangeMin() + 1 + i };
-          for (let j = i; j < Math.min(i + bs, series.length); j++) {
-            b.r += series[j].r; b.e += series[j].e; b.i += series[j].i; b.o += series[j].o;
-          }
-          buckets.push(b);
+        const { from_minute: from, to_minute: end } = cache.stats;
+        const bs = range === "15m" ? 1 : range === "24h" ? 15 : 120;
+        const start = Math.floor(from / bs) * bs;
+        const buckets = Array.from({ length: Math.floor((end - start) / bs) + 1 }, (_, i) =>
+          ({ ...emptyBucket(), startMin: start + i * bs }));
+        for (const m of minutes) {
+          addMinute(buckets[Math.floor((m.minute - start) / bs)], m);
         }
         const pick = (b) => metric === "requests" ? b.r : metric === "tokens" ? b.i + b.o : b.e;
         const rawMax = Math.max(...buckets.map(pick), 1);
@@ -146,8 +172,6 @@
           const okPart = total - errPart;
           const hpct = (total / yMax) * 100;
           const epct = total > 0 ? (errPart / total) * 100 : 0;
-          const inPct = metric === "tokens" && total > 0 ? (b.i / total) * 100 : 0;
-          const head = `${fmtT(b.startMin)} – ${fmtT(b.startMin + bs - 1)}`;
           const bar = h("div", {
             class: "c-bar",
             style: {
@@ -159,15 +183,17 @@
               borderRadius: "1px 1px 0 0",
             },
             onmouseenter: () => {
+              const stamp = (min) => new Date(min * 60000).toLocaleTimeString([], {
+                ...(range === "7d" ? { month: "short", day: "numeric" } : {}), hour: "2-digit", minute: "2-digit",
+              });
+              const head = bs === 1 ? stamp(b.startMin) : `${stamp(Math.max(from, b.startMin))} – ${stamp(Math.min(end, b.startMin + bs - 1))}`;
               tip.innerHTML = "";
               tip.append(
                 h("div", { class: "t-head" }, head),
                 h("div", null, FG.fmt(b.r) + " requests · ", h("span", { class: "t-err" }, FG.fmt(b.e) + " failed")),
                 metric === "tokens"
-                  ? h("div", null,
-                      h("span", { style: { color: "var(--primary)" } }, FG.fmt(b.i) + " in"),
-                      " · ",
-                      h("span", { style: { color: "var(--muted)" } }, FG.fmt(b.o) + " out"))
+                  ? h("div", null, tokenTypes.map(({ label, color, count }) =>
+                      h("div", null, swatch(color), " ", label, " · ", count(b).toLocaleString())))
                   : h("div", { class: "muted" }, FG.fmt(b.i + b.o) + " tokens"));
               const er = el.getBoundingClientRect();
               const br = bar.getBoundingClientRect();
@@ -177,11 +203,10 @@
             onmouseleave: () => { tip.style.opacity = "0"; },
           });
           if (metric === "tokens" && total > 0) {
-            bar.append(
-              h("div", { style: { position: "absolute", bottom: "0", left: "0", width: "100%", height: inPct + "%", background: "var(--primary)" } }));
-            if (inPct < 100) {
-              bar.append(
-                h("div", { style: { position: "absolute", bottom: inPct + "%", left: "0", width: "100%", height: (100 - inPct) + "%", background: "var(--faint)" } }));
+            bar.classList.add("token-column");
+            for (const { color, count } of tokenTypes) {
+              const value = count(b);
+              if (value) bar.append(h("span", { style: { height: (100 * value / total) + "%", background: color } }));
             }
           } else if (errPart > 0 && okPart > 0) {
             bar.append(
@@ -208,12 +233,12 @@
             : metric === "errors"
               ? h("div", { class: "chart-legend" },
                   h("span", { class: "legend-item" }, h("span", { class: "legend-swatch", style: { background: "var(--error)" } }), "failed requests"))
-              : h("div", { class: "chart-legend" },
-                  h("span", { class: "legend-item" }, h("span", { class: "legend-swatch", style: { background: "var(--primary)" } }), "input"),
-                  h("span", { class: "legend-item" }, h("span", { class: "legend-swatch", style: { background: "var(--faint)" } }), "output"));
+              : h("div", { class: "chart-legend" }, tokenTypes.map(({ label, color }) =>
+                  h("span", { class: "legend-item" }, swatch(color), label)));
+        const unit = bs === 1 ? "minute" : bs + " min";
         return h("div", { class: "card" },
           h("div", { class: "card-title" },
-            h("h3", null, metric === "requests" ? "Requests per minute" : metric === "tokens" ? "Tokens per minute" : "Failed requests per minute"),
+            h("h3", null, (metric === "requests" ? "Requests" : metric === "tokens" ? "Tokens" : "Failed requests") + " per " + unit),
             h("div", { class: "side" }, legend, metricSeg())),
           wrap);
       };
@@ -395,10 +420,13 @@
         if (gen !== FG.renderGen) return;
         root.innerHTML = "";
         const stats = cache.stats || { minutes: [] };
-        let req = 0, errs = 0, inTok = 0, outTok = 0, cost = 0;
+        const totals = emptyBucket();
+        let cost = 0;
         for (const m of stats.minutes || []) {
-          req += m.requests; errs += m.errors; inTok += m.input_tokens; outTok += m.output_tokens; cost += m.cost;
+          addMinute(totals, m);
+          cost += m.cost;
         }
+        const { r: req, e: errs, i: inTok, o: outTok } = totals;
         const errRate = req > 0 ? (100 * errs / req) : 0;
         const perMin = req / rangeMin();
         root.append(
@@ -411,12 +439,11 @@
                 cache.updated ? "updated " + cache.updated : ""),
               autoBtn(),
               h("button", { class: "btn ghost sm", type: "button", onclick: () => load() }, FG.icons.refresh(), " Refresh")),
+            tokenCard(totals),
             h("div", { class: "kpi-grid" },
               kpi("Requests", FG.fmt(req), (perMin >= 100 ? FG.fmt(Math.round(perMin)) : perMin.toFixed(1)) + "/min avg"),
               kpi("Failed", FG.fmt(errs), errs > 0 ? errRate.toFixed(errRate < 10 ? 1 : 0) + "% error rate" : "zero errors", errs > 0 ? "err" : ""),
               kpi("Success rate", req > 0 ? (100 - errRate).toFixed(errRate < 10 ? 1 : 0) + "%" : "—", req + " requests served", req > 0 && errRate < 5 ? "ok" : ""),
-              kpi("Input tokens", FG.fmt(inTok), "prompt tokens"),
-              kpi("Output tokens", FG.fmt(outTok), "completion tokens"),
               kpi("Est. cost", FG.money(cost), inTok + outTok > 0 ? "$" + (cost / ((inTok + outTok) / 1e6)).toFixed(2) + " / 1M tok" : "no pricing set")),
             chartCard(),
             h("div", { class: "grid2" }, providerCard(), apiKeysCard()),
@@ -425,20 +452,22 @@
             recentCard()));
       };
 
+      let loadGen = 0;
       const load = async () => {
+        const generation = ++loadGen;
         try {
           const [stats, health, recent] = await Promise.all([
             api.get("/stats?range=" + range),
             api.get("/health"),
             api.get("/recent"),
           ]);
-          if (gen !== FG.renderGen) return;
+          if (gen !== FG.renderGen || generation !== loadGen) return;
           cache.stats = stats;
           cache.health = health;
           cache.recent = recent;
           cache.updated = new Date().toLocaleTimeString();
         } catch (ex) {
-          if (gen !== FG.renderGen) return;
+          if (gen !== FG.renderGen || generation !== loadGen) return;
           root.innerHTML = "";
           root.append(h("div", { class: "card" },
             h("p", { class: "error-text", style: { margin: "0" } }, "Failed to load dashboard: " + ex.message)));
@@ -624,6 +653,17 @@
   };
 
   /* ================= PROVIDER DETAIL ================= */
+  const proxyAddressCell = (px) => {
+    const cell = h("td", null, h("span", { class: "chip" }, px.scheme), " ",
+      h("span", { class: "mono small" }, px.host));
+    if (px.skip_tls_verify) {
+      const badge = FG.badge("TLS skip", "warning", false);
+      badge.title = "Certificate verification is disabled for this proxy (curl -k)";
+      cell.append(" ", badge);
+    }
+    return cell;
+  };
+
   FG.pages.providerDetail = {
     title: "Provider",
     async render(content, params) {
@@ -1110,13 +1150,7 @@
                 return h("tr", null,
                   h("td", { class: "num mono" }, i + 1),
                   h("td", { style: { fontWeight: "600" } }, px.name),
-                  h("td", null, h("span", { class: "chip" }, px.scheme + " "), " ",
-                    h("span", { class: "mono small" }, px.host),
-                    px.skip_tls_verify ? " " + (() => {
-                      const b = FG.badge("TLS skip", "warning", false);
-                      b.title = "Certificate verification is disabled for this proxy (curl -k)";
-                      return b;
-                    })() : null),
+                  proxyAddressCell(px),
                   h("td", { class: "num small mono" }, FG.fmt(px.calls || 0)),
                   h("td", null, statusEl),
                   h("td", { style: { textAlign: "right", whiteSpace: "nowrap" } },
@@ -1125,6 +1159,20 @@
                     h("button", { class: "btn sm danger", type: "button", title: "Remove from pool",
                       onclick: () => savePool(ids.filter((x) => x !== px.id)) }, FG.icons.x())));
               }))
+              : p.proxy_pool_blocked ? h("div", { class: "toolbar" },
+                h("span", { class: "small" }, "Connections blocked. Auto-delete removed the last proxy. Add a proxy or allow direct connections."),
+                h("button", { class: "btn sm", type: "button", onclick: async (event) => {
+                  const button = event.currentTarget;
+                  FG.withSpinner(button, true, "Saving…");
+                  try {
+                    await api.post(`/providers/${p.id}/direct`);
+                    FG.toast("Direct connections enabled for " + p.name, "success");
+                    await load();
+                  } catch (ex) {
+                    FG.toast(ex.message, "error");
+                    FG.withSpinner(button, false);
+                  }
+                } }, "Use direct connection"))
               : h("p", { class: "small muted", style: { margin: "6px 0 2px" } },
                 "Direct egress: upstream requests leave from this host's own address. Add proxies to route them through a pool."));
         };
@@ -1271,6 +1319,47 @@
       let loadVersion = 0;
       let headBox = null;
       const rowRefs = new Map();    // visible rows, for live check and selection updates
+
+      const autoDeleteSettings = async (event) => {
+        const opener = event.currentTarget;
+        FG.withSpinner(opener, true, "Loading…");
+        let rule;
+        try {
+          rule = await api.get("/proxies/auto-delete");
+        } catch (ex) {
+          FG.toast(ex.message, "error");
+          return;
+        } finally {
+          FG.withSpinner(opener, false);
+        }
+        if (gen !== FG.renderGen) return;
+        const enabled = h("input", { type: "checkbox", checked: rule.enabled });
+        const percent = h("input", { id: "proxy-min-success", class: "input", type: "number", min: 0, max: 100,
+          step: 1, required: true, value: rule.min_success_percent });
+        const err = FG.formError();
+        const save = h("button", { class: "btn primary", type: "button" }, "Save");
+        const modal = FG.modal("Automatic proxy deletion",
+          h("div", null,
+            h("label", { class: "key-pick" }, enabled, "Enable automatic deletion"),
+            h("div", { class: "field" }, h("label", { for: percent.id }, "Minimum connection success (%)"), percent,
+              h("div", { class: "hint" }, "Every minute, delete proxies with more than 100 routed calls and a success rate below this value. Counts start at gateway startup or when the proxy connection settings change.")),
+            h("p", { class: "small muted" }, "An upstream HTTP response counts as a successful connection. Manual checks are excluded. A provider that loses its last proxy will block connections."), err),
+          [h("button", { class: "btn ghost", type: "button", onclick: () => modal.close() }, "Cancel"), save]);
+        save.addEventListener("click", async () => {
+          if (!percent.reportValidity()) return;
+          FG.withSpinner(save, true, "Saving…");
+          err.hide();
+          try {
+            await api.put("/proxies/auto-delete", { enabled: enabled.checked, min_success_percent: percent.valueAsNumber });
+            modal.close();
+            FG.toast("Auto-delete settings saved", "success");
+            await load();
+          } catch (ex) {
+            err.show(ex.message);
+            FG.withSpinner(save, false);
+          }
+        });
+      };
 
       const proxyModal = (existing) => {
         const isEdit = !!existing;
@@ -1649,18 +1738,14 @@
         return h("tr", null,
           h("td", { class: "check-cell" }, box),
           h("td", { style: { fontWeight: "600" } }, px.name),
-          h("td", null, h("span", { class: "chip" }, px.scheme + " "), " ",
-            h("span", { class: "mono small" }, px.host),
-            px.skip_tls_verify ? " " + (() => {
-              const b = FG.badge("TLS skip", "warning", false);
-              b.title = "Certificate verification is disabled for this proxy (curl -k)";
-              return b;
-            })() : null),
+          proxyAddressCell(px),
           h("td", null, (px.used_by || []).length
             ? px.used_by.map((n) => h("a", { class: "chip", href: "#/providers", title: n }, n))
             : h("span", { class: "small faint" }, "—")),
           h("td", { class: "num small mono" }, FG.fmt(px.calls || 0)),
           h("td", { class: "num small mono" }, px.errors ? h("span", { style: { color: "var(--error)" } }, FG.fmt(px.errors)) : h("span", { class: "faint" }, "—")),
+          h("td", { class: "num small mono", title: "Successful connections / routed proxy calls" },
+            px.calls ? ((px.calls - px.errors) * 100 / px.calls).toLocaleString(undefined, { maximumFractionDigits: 2 }) + "%" : "—"),
           statusCell,
           h("td", { style: { textAlign: "right", whiteSpace: "nowrap" } },
             checkBtn, " ",
@@ -1700,9 +1785,9 @@
           h("tr", null,
             h("th", { class: "check-cell" }, headBox),
             h("th", null, "Name"), h("th", null, "Address"), h("th", null, "Used by"),
-            h("th", { class: "num" }, "Calls"), h("th", { class: "num" }, "Errors"), h("th", null, "Status"),
+            h("th", { class: "num" }, "Calls"), h("th", { class: "num" }, "Errors"), h("th", { class: "num" }, "Success"), h("th", null, "Status"),
             h("th", { style: { textAlign: "right" } }, "Actions")),
-          ...rows.length ? rows.map(proxyRow) : [h("tr", null, h("td", { colspan: "8" },
+          ...rows.length ? rows.map(proxyRow) : [h("tr", null, h("td", { colspan: "9" },
             FG.empty(null, "No matching proxies", "No proxies match the current filter.")))]));
         syncBar();
       };
@@ -1724,7 +1809,8 @@
       content.append(
         h("div", { class: "page-head" },
           h("div", null, h("h1", null, "Proxies"), h("p", null, FG.pages.proxies.sub)),
-          h("div", { class: "page-actions" },
+          h("div", { class: "page-actions", style: { flexWrap: "wrap", maxWidth: "100%" } },
+            h("button", { class: "btn", type: "button", onclick: autoDeleteSettings }, "Auto-delete settings"),
             testAllBtn,
             h("button", { class: "btn", type: "button", onclick: () => importModal() }, FG.icons.plus(), " Import list"),
             h("button", { class: "btn primary", type: "button", onclick: () => proxyModal(null) }, FG.icons.plus(), " Create proxy"),

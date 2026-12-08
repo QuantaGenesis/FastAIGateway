@@ -35,7 +35,42 @@ func (s *Store) Close() error { return s.db.Close() }
 
 // Released databases up through v1.0.3 have user_version 0. Append new
 // migrations here in order. Each index + 1 is the resulting schema version.
-var migrations = []func(*sql.Tx) error{migrateLegacySchema}
+var migrations = []func(*sql.Tx) error{migrateLegacySchema, migrateUsageCacheTokens, migrateProxyAutoDelete}
+
+func migrateProxyAutoDelete(tx *sql.Tx) error {
+	has, err := tableHasColumn(tx, "providers", "proxy_pool_blocked")
+	if err != nil {
+		return err
+	}
+	if !has {
+		if _, err := tx.Exec("ALTER TABLE providers ADD COLUMN proxy_pool_blocked INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec(`CREATE TABLE IF NOT EXISTS proxy_auto_delete (
+		id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL DEFAULT 0,
+		min_success_percent INTEGER NOT NULL DEFAULT 60 CHECK(min_success_percent BETWEEN 0 AND 100));
+		INSERT OR IGNORE INTO proxy_auto_delete(id) VALUES(1);
+		CREATE TABLE IF NOT EXISTS proxy_sequence (id INTEGER PRIMARY KEY CHECK(id=1), last_id INTEGER NOT NULL);
+		INSERT INTO proxy_sequence VALUES(1,(SELECT COALESCE(MAX(id),0) FROM proxies))
+		ON CONFLICT(id) DO UPDATE SET last_id=MAX(last_id,excluded.last_id)`)
+	return err
+}
+
+func migrateUsageCacheTokens(tx *sql.Tx) error {
+	for _, column := range []string{"cache_read_tokens", "cache_write_tokens"} {
+		has, err := tableHasColumn(tx, "usage_minutes", column)
+		if err != nil {
+			return err
+		}
+		if !has {
+			if _, err := tx.Exec("ALTER TABLE usage_minutes ADD COLUMN " + column + " INTEGER NOT NULL DEFAULT 0"); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
 
 func (s *Store) migrate() error {
 	ctx := context.Background()
@@ -465,16 +500,17 @@ func now() int64 { return time.Now().Unix() }
 // ---- row types ----
 
 type Provider struct {
-	MaxInflight  int               `json:"max_inflight"`
-	ID           int64             `json:"id"`
-	Name         string            `json:"name"`
-	BaseURL      string            `json:"base_url"`
-	Protocol     string            `json:"protocol"`
-	AuthHeader   string            `json:"auth_header"`
-	ExtraHeaders map[string]string `json:"extra_headers"`
-	ProxyIDs     []int64           `json:"proxy_ids"` // ordered egress proxy pool; empty = direct
-	Enabled      bool              `json:"enabled"`
-	CreatedAt    int64             `json:"created_at"`
+	MaxInflight      int               `json:"max_inflight"`
+	ID               int64             `json:"id"`
+	Name             string            `json:"name"`
+	BaseURL          string            `json:"base_url"`
+	Protocol         string            `json:"protocol"`
+	AuthHeader       string            `json:"auth_header"`
+	ExtraHeaders     map[string]string `json:"extra_headers"`
+	ProxyIDs         []int64           `json:"proxy_ids"`                    // ordered egress proxy pool
+	ProxyPoolBlocked bool              `json:"proxy_pool_blocked,omitempty"` // auto-deletion emptied the pool
+	Enabled          bool              `json:"enabled"`
+	CreatedAt        int64             `json:"created_at"`
 }
 
 // Proxy is one egress proxy. URLEncrypted holds the full URL (including any
@@ -567,13 +603,15 @@ type EndpointKey struct {
 }
 
 type UsageMinute struct {
-	Minute       int64
-	EndpointID   int64
-	ComboID      int64
-	ModelID      int64
-	Requests     int64
-	Errors       int64
-	InputTokens  int64
-	OutputTokens int64
-	Cost         float64
+	Minute           int64
+	EndpointID       int64
+	ComboID          int64
+	ModelID          int64
+	Requests         int64
+	Errors           int64
+	InputTokens      int64
+	OutputTokens     int64
+	CacheReadTokens  int64
+	CacheWriteTokens int64
+	Cost             float64
 }

@@ -5,6 +5,7 @@
 package state
 
 import (
+	"bytes"
 	"net/http"
 	"net/url"
 	"sync/atomic"
@@ -34,11 +35,14 @@ type Proxy struct {
 // alive) cool the proxy: upstream 4xx/5xx responses prove the tunnel works
 // and must not be attributed to the proxy. A success resets the streak.
 type ProxyBreaker struct {
-	until    atomic.Int64 // cooldown expiry, unix ms; 0 = open
-	failures atomic.Int64 // consecutive connect failures
-	calls    atomic.Int64
-	errs     atomic.Int64
-	lastErr  atomic.Int64 // unix ms of the last failure
+	// Connection settings that produced these samples, immutable after construction.
+	encryptedURL []byte
+	insecure     bool
+	until        atomic.Int64 // cooldown expiry, unix ms; 0 = open
+	failures     atomic.Int64 // consecutive connect failures
+	calls        atomic.Int64
+	errs         atomic.Int64
+	lastErr      atomic.Int64 // unix ms of the last failure
 }
 
 const (
@@ -104,7 +108,22 @@ func (b *ProxyBreaker) Stats() (calls, errors int64) {
 	if b == nil {
 		return 0, 0
 	}
-	return b.calls.Load(), b.errs.Load()
+	// Fail increments calls before errors. Read errors first so a concurrent
+	// failure cannot inflate the failure rate used for deletion.
+	errors = b.errs.Load()
+	return b.calls.Load(), errors
+}
+
+func (b *ProxyBreaker) matches(encryptedURL []byte, insecure bool) bool {
+	return b != nil && b.insecure == insecure && bytes.Equal(b.encryptedURL, encryptedURL)
+}
+
+// ProxyConnectionStats ignores an old snapshot if a proxy was replaced or edited.
+func (s *Snapshot) ProxyConnectionStats(id int64, encryptedURL []byte, insecure bool) (int64, int64) {
+	if px := s.Proxies[id]; px != nil && px.Breaker.matches(encryptedURL, insecure) {
+		return px.Breaker.Stats()
+	}
+	return 0, 0
 }
 
 // earliest returns the pool member whose cooldown expires first — the
@@ -196,7 +215,8 @@ func (m *Manager) ProxyState(id int64) ProxyStateView {
 	if b == nil {
 		return ProxyStateView{}
 	}
-	return ProxyStateView{Calls: b.calls.Load(), Errors: b.errs.Load(), CooldownRemainMS: b.CooldownRemainingMS(now)}
+	calls, errs := b.Stats()
+	return ProxyStateView{Calls: calls, Errors: errs, CooldownRemainMS: b.CooldownRemainingMS(now)}
 }
 
 // ClearProxyCooldown re-opens a proxy for traffic (admin action).

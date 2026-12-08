@@ -141,6 +141,13 @@ func main() {
 	}
 
 	mux := http.NewServeMux()
+	cleanupDone := make(chan struct{})
+	go func() {
+		defer close(cleanupDone)
+		ticks := time.NewTicker(time.Minute)
+		defer ticks.Stop()
+		adminAPI.RunProxyAutoDelete(stopWriter, ticks.C)
+	}()
 	gw.Register(mux)
 	adminAPI.Register(mux)
 	mux.Handle("/admin", adminui.Handler())
@@ -171,6 +178,7 @@ func main() {
 		srv.Close()
 	}
 	close(stopWriter)
+	<-cleanupDone
 	<-writerDone
 	if err := agg.Flush(time.Now().Unix()/60+1, st.UpsertUsage); err != nil {
 		fatal("final usage flush: %v", err)

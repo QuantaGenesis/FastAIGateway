@@ -4,20 +4,23 @@ package usage
 import (
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"fastgateway/internal/store"
 )
 
 // Record is one completed request, pushed by the proxy after it returns.
 type Record struct {
-	EndpointID int64
-	ComboID    int64
-	ModelID    int64
-	TokensOnly bool // reported usage from an attempt retried before delivery
-	Err        bool
-	InTokens   int64
-	OutTokens  int64
-	Cost       float64
+	EndpointID       int64
+	ComboID          int64
+	ModelID          int64
+	TokensOnly       bool // reported usage from an attempt retried before delivery
+	Err              bool
+	InTokens         int64
+	OutTokens        int64
+	CacheReadTokens  int64
+	CacheWriteTokens int64
+	Cost             float64
 }
 
 // RecentEntry is one entry of the in-memory recent-request log.
@@ -32,6 +35,21 @@ type RecentEntry struct {
 	TTFBMS    int64  `json:"ttfb_ms"`
 	Stream    bool   `json:"stream"`
 	Estimated bool   `json:"estimated,omitempty"`
+}
+
+const maxRecentEntries = 10_000
+const recentLabelBytes = 256
+
+// Copy only an oversized label's prefix so the log cannot retain its backing string.
+func recentLabel(s string) string {
+	if len(s) <= recentLabelBytes {
+		return s
+	}
+	end := recentLabelBytes - len("…")
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end] + "…"
 }
 
 type Aggregator struct {
@@ -49,13 +67,14 @@ type bucketKey struct{ endpoint, combo, model int64 }
 
 type bucketAgg struct {
 	requests, errors, inTok, outTok int64
+	cacheRead, cacheWrite           int64
 	cost                            float64
 }
 
 func NewAggregator(recentMax int) *Aggregator {
 	a := &Aggregator{
 		buckets:   map[int64]map[bucketKey]*bucketAgg{},
-		recentMax: recentMax,
+		recentMax: min(recentMax, maxRecentEntries),
 	}
 	return a
 }
@@ -97,6 +116,8 @@ func (a *Aggregator) restoreMinutes(rows []store.UsageMinute) {
 		b.errors += r.Errors
 		b.inTok += r.InputTokens
 		b.outTok += r.OutputTokens
+		b.cacheRead += r.CacheReadTokens
+		b.cacheWrite += r.CacheWriteTokens
 		b.cost += r.Cost
 	}
 }
@@ -125,6 +146,8 @@ func (a *Aggregator) Push(r Record) {
 	}
 	b.inTok += r.InTokens
 	b.outTok += r.OutTokens
+	b.cacheRead += r.CacheReadTokens
+	b.cacheWrite += r.CacheWriteTokens
 	b.cost += r.Cost
 }
 
@@ -142,7 +165,8 @@ func (a *Aggregator) takeClosedMinutes(curMinute int64) []store.UsageMinute {
 		for k, b := range a.buckets[min] {
 			rows = append(rows, store.UsageMinute{
 				Minute: min, EndpointID: k.endpoint, ComboID: k.combo, ModelID: k.model,
-				Requests: b.requests, Errors: b.errors, InputTokens: b.inTok, OutputTokens: b.outTok, Cost: b.cost,
+				Requests: b.requests, Errors: b.errors, InputTokens: b.inTok, OutputTokens: b.outTok,
+				CacheReadTokens: b.cacheRead, CacheWriteTokens: b.cacheWrite, Cost: b.cost,
 			})
 		}
 		delete(a.buckets, min)
@@ -156,6 +180,8 @@ func (a *Aggregator) AddRecent(e RecentEntry) {
 	if a.recentMax <= 0 {
 		return
 	}
+	e.Endpoint = recentLabel(e.Endpoint)
+	e.Model = recentLabel(e.Model)
 	a.recentMu.Lock()
 	defer a.recentMu.Unlock()
 	if len(a.recent) < a.recentMax {
@@ -193,6 +219,8 @@ func (a *Aggregator) LiveMinutes(from, to int64) []LiveMinuteRow {
 			agg.Errors += b.errors
 			agg.InputTokens += b.inTok
 			agg.OutputTokens += b.outTok
+			agg.CacheReadTokens += b.cacheRead
+			agg.CacheWriteTokens += b.cacheWrite
 			agg.Cost += b.cost
 		}
 		out = append(out, agg)
@@ -202,15 +230,17 @@ func (a *Aggregator) LiveMinutes(from, to int64) []LiveMinuteRow {
 
 // DimAgg is one in-memory usage bucket keyed by endpoint/combo/model.
 type DimAgg struct {
-	Minute     int64
-	EndpointID int64
-	ComboID    int64
-	ModelID    int64
-	Requests   int64
-	Errors     int64
-	InTokens   int64
-	OutTokens  int64
-	Cost       float64
+	Minute           int64
+	EndpointID       int64
+	ComboID          int64
+	ModelID          int64
+	Requests         int64
+	Errors           int64
+	InTokens         int64
+	OutTokens        int64
+	CacheReadTokens  int64
+	CacheWriteTokens int64
+	Cost             float64
 }
 
 // LiveBuckets returns the still-unflushed per-dimension buckets so the admin
@@ -226,7 +256,8 @@ func (a *Aggregator) LiveBuckets(from, to int64) []DimAgg {
 		}
 		for k, b := range a.buckets[min] {
 			out = append(out, DimAgg{Minute: min, EndpointID: k.endpoint, ComboID: k.combo, ModelID: k.model,
-				Requests: b.requests, Errors: b.errors, InTokens: b.inTok, OutTokens: b.outTok, Cost: b.cost})
+				Requests: b.requests, Errors: b.errors, InTokens: b.inTok, OutTokens: b.outTok,
+				CacheReadTokens: b.cacheRead, CacheWriteTokens: b.cacheWrite, Cost: b.cost})
 		}
 	}
 	return out

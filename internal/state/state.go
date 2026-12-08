@@ -482,12 +482,13 @@ func (m *Manager) Build(st *store.Store, decrypt func([]byte) (string, error)) e
 
 	// egress proxies: decrypt into memory once; clients are cached per id
 	// and shared by every provider pool that references the proxy
+	breakers := make(map[int64]*ProxyBreaker, len(proxies))
 	for _, pr := range proxies {
 		br := m.proxyBreakers[pr.ID]
-		if br == nil {
-			br = &ProxyBreaker{}
-			m.proxyBreakers[pr.ID] = br
+		if !br.matches(pr.URLEncrypted, pr.SkipTLSVerify) {
+			br = &ProxyBreaker{encryptedURL: pr.URLEncrypted, insecure: pr.SkipTLSVerify}
 		}
+		breakers[pr.ID] = br
 		px := &Proxy{ID: pr.ID, Name: pr.Name, Scheme: pr.Scheme, Host: pr.Host,
 			SkipTLSVerify: pr.SkipTLSVerify, Enabled: pr.Enabled, Breaker: br}
 		pt, err := decrypt(pr.URLEncrypted)
@@ -503,6 +504,14 @@ func (m *Manager) Build(st *store.Store, decrypt func([]byte) (string, error)) e
 		}
 	}
 
+	m.proxyBreakers = breakers
+	for id, entry := range m.proxyClients {
+		if snap.Proxies[id] == nil {
+			entry.client.CloseIdleConnections()
+			delete(m.proxyClients, id)
+		}
+	}
+
 	// providers
 	for _, p := range providers {
 		client := m.clientLocked(p)
@@ -514,7 +523,7 @@ func (m *Manager) Build(st *store.Store, decrypt func([]byte) (string, error)) e
 		prov := &Provider{MaxInflight: p.MaxInflight, Runtime: m.clients[p.ID].runtime,
 			ID: p.ID, Name: p.Name, BaseURL: p.BaseURL, Protocol: p.Protocol,
 			AuthHeader: p.AuthHeader, ExtraHeaders: p.ExtraHeaders, Enabled: p.Enabled,
-			Client: client, ProxyCursor: cur, ProxyRequired: len(p.ProxyIDs) > 0,
+			Client: client, ProxyCursor: cur, ProxyRequired: p.ProxyPoolBlocked || len(p.ProxyIDs) > 0,
 		}
 		for _, pid := range p.ProxyIDs {
 			if px := snap.Proxies[pid]; px != nil && px.Enabled {

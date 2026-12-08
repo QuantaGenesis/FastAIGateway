@@ -64,6 +64,9 @@ func TestResponsesUsageAcrossRetries(t *testing.T) {
 			if len(buckets) != 1 || buckets[0].Requests != 1 || buckets[0].Errors != wantErrors || buckets[0].InTokens != wantIn || buckets[0].OutTokens != 7 || math.Abs(buckets[0].Cost-wantCost) > 1e-12 {
 				t.Fatalf("buckets=%+v", buckets)
 			}
+			if buckets[0].CacheReadTokens != 100 || buckets[0].CacheWriteTokens != 0 {
+				t.Fatalf("cached input across attempts: %+v", buckets[0])
+			}
 		})
 	}
 }

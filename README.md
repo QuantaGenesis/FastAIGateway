@@ -91,6 +91,21 @@ If you set `listen` in `config.yaml`, use that port.
 2. Create a combo and set the model name clients will request.
 3. Create a client key under **API Keys** and use **Request examples** to copy a request.
 
+### Logs and retention
+
+| Data | Default retention |
+|---|---|
+| **Dashboard → Recent requests** | The latest 1,000 requests in RAM, cleared at restart. Each entry contains metadata such as model, status and token counts. Endpoint and model labels are limited to 256 bytes each. |
+| **Dashboard usage history** | Per-minute aggregates in SQLite for 90 days, pruned hourly. Lifetime token totals per API key are kept for quota accounting. SQLite can reuse the freed space. |
+| **Docker service logs** | For the Docker Engine’s `json-file` and `local` drivers, the installer sets a 5 MiB rotation threshold and keeps two files per container. Other drivers follow the host’s logging policy. |
+| **Native service logs** | Per release, the installer writes `gateway.log` and keeps one rotated file, `gateway.log.1`, up to 5 MiB each. |
+
+Set `recent_log_size` in `config.yaml` to change the RAM history (maximum 10,000).
+Set it to `0` to disable recent requests while continuing to track usage and quotas.
+Set `usage_retention_days` to change the SQLite history window. Restart the
+gateway to apply configuration changes. The new installer's service-log limits
+apply when it starts a native process or creates a Docker container.
+
 ### Token usage and prices
 
 The gateway uses upstream usage for quota, rate limits and cost. If a provider
@@ -99,6 +114,14 @@ an embedded tokenizer for recognized OpenAI models and a byte estimate for
 other models or long tails. OpenAI and Anthropic clients receive the same
 billable totals on translated routes. A retry counts as one client request
 and includes the usage reported by each upstream attempt.
+
+Under **Dashboard → Token usage**, the total is input plus output. The chart
+separates reported cache reads and writes from the remaining input, so each
+token appears once. The percentage is reported cache reads divided by all
+input in the selected range. Older records and providers that omit cache
+details contribute to **Other input**. A dash means no cache activity was
+recorded in the range. Cache counters share the existing per-minute batch
+write to SQLite.
 
 Set prices per million tokens on the provider's model list. Each model can
 have separate input, output, cache read and cache write rates. Empty cache
@@ -116,6 +139,20 @@ them in list order. The picker offers enabled proxies outside the current pool.
 Use **Remove all** in the same panel to detach every proxy from this provider.
 Once you confirm, new requests to this provider connect directly. The proxies
 remain available under **Proxies** and in any other provider pools that use them.
+
+**Proxies → Auto-delete settings** enables a cleanup that runs once a minute,
+even with the admin UI closed. It starts disabled. A proxy becomes eligible
+after its 101st routed call when its connection success rate is strictly below
+the configured percentage (default **60%**). A completed HTTP connection counts
+as a success even if the upstream API returns an error. Manual proxy checks
+are excluded. Calls and errors are counted across providers and reset on
+gateway restart or when the proxy URL or TLS verification setting changes.
+
+Auto-delete removes the proxy from every provider pool. If it removes a
+provider’s last proxy, new connections through that provider are blocked,
+including after restart. Open **Egress proxy pool** on the provider to add a
+replacement or select **Use direct connection**.
+
 Under **API keys**, **Check all** checks up to four keys concurrently, honoring
 a lower concurrency setting on the provider. Each row shows its own verdict.
 Every upstream call for that provider (inference, key checks, model

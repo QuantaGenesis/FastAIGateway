@@ -5,5 +5,5 @@ db_path: fastgateway.db
 # body_limit_mb: 16
 # max_inflight: 2000
 # endpoint_max_inflight: 256
-# usage_retention_days: 90
-# recent_log_size: 1000
+# usage_retention_days: 90  # per-minute usage in SQLite; lifetime token totals are retained
+# recent_log_size: 1000     # recent requests in RAM; 0 disables, maximum 10000

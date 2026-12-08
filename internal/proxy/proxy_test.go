@@ -21,7 +21,7 @@ import (
 // harness wires a full gateway against temp SQLite and lets tests register
 // stub upstreams.
 type harness struct {
-	t           *testing.T
+	t           testing.TB
 	st          *store.Store
 	mgr         *state.Manager
 	agg         *usage.Aggregator
@@ -31,7 +31,7 @@ type harness struct {
 	epID        int64
 }
 
-func newHarness(t *testing.T) *harness {
+func newHarness(t testing.TB) *harness {
 	t.Helper()
 	dir := t.TempDir()
 	st, err := store.Open(dir + "/test.db")
