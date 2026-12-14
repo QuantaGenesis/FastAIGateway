@@ -3,6 +3,10 @@
 A lightweight Go gateway for OpenAI and Anthropic APIs. It routes requests in
 memory and ships with an admin UI in a single binary.
 
+![Dashboard — recent requests, usage history, and token usage at a glance](images/Screenshot_1.png)
+
+![Playground — test any combo end-to-end with the raw upstream request, raw output, latency, and the proxy used](images/Screenshot_2.png)
+
 - **Routing** — use a combo to route a public model across providers, models,
   and API keys with strategies such as failover, weighted routing, and round robin.
 - **API support** — OpenAI Chat Completions, Responses, and Embeddings.
