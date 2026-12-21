@@ -13,7 +13,7 @@ memory and ships with an admin UI in a single binary.
   Anthropic Messages and token counting. Chat streams can bridge both formats.
 - **Egress proxies** — send upstream traffic through HTTP/HTTPS/SOCKS5
   proxies. Multiple proxies per provider rotate round-robin and fail over
-  automatically; credentials are encrypted at rest. See `PROXY_DESIGN.md`.
+  automatically. Credentials are encrypted at rest.
 - **Admin** — discover models, manage encrypted keys and client quotas, track
   usage, copy ready-to-run cURL, Python, and Node.js requests, and test any
   combo end-to-end in a chat **Playground** that shows the raw upstream
