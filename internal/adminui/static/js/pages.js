@@ -2475,17 +2475,20 @@
   /* ================= PLAYGROUND ================= */
   FG.pages.playground = {
     title: "Playground",
-    sub: "Send a real chat request through the gateway: pick a combo, an upstream key to pin, and the API key to test with. Raw traffic and latency are shown per attempt.",
+    sub: "Test a combo and inspect the request, response and latency for each attempt.",
     async render(content) {
       const gen = FG.renderGen;
       let combos = [], providers = [], endpointKeys = [];
-      let busy = false;
-      let lastResult = null;
+      let activeRequest = null;
 
       const comboSel = h("select", { class: "select" });
       const provSel = h("select", { class: "select" });
       const keySel = h("select", { class: "select" });
       const msgIn = h("textarea", { class: "textarea mono", style: { minHeight: "92px" }, value: "Hello" });
+      const streamIn = h("input", { type: "checkbox", role: "switch", name: "stream" });
+      const maxTokensIn = h("input", { class: "input mono", type: "number", name: "max_tokens",
+        "aria-label": "Max output tokens", min: 1, step: 1, value: 4096, placeholder: "Provider default" });
+      const stopBtn = h("button", { class: "btn hidden", type: "button", onclick: () => activeRequest?.abort() }, "Stop");
       const sendBtn = h("button", { class: "btn primary", type: "button", onclick: () => send() }, FG.icons.play(), " Send");
       const errEl = FG.formError();
       const latEl = h("div", { class: "pg-lat" });
@@ -2542,29 +2545,100 @@
         syncProviderKeys();
       };
 
+      const makeReply = () => {
+        const text = document.createTextNode("");
+        const reasoning = document.createTextNode("");
+        const node = h("div", null);
+        const append = (message) => {
+          if (!message) return;
+          const thought = message.reasoning_content || message.reasoning;
+          if (typeof thought === "string" && thought) {
+            if (!reasoning.length) node.prepend(
+              h("details", { class: "pg-reasoning" }, h("summary", null, "Reasoning"),
+                h("div", { class: "pg-reply muted" }, reasoning)));
+            reasoning.appendData(thought);
+          }
+          const content = Array.isArray(message.content)
+            ? message.content.map((part) => part?.text || part?.refusal || "").join("")
+            : message.content;
+          const answer = content || message.refusal;
+          if (typeof answer === "string" && answer) {
+            if (!text.length) node.append(
+              h("div", { class: "pg-block-head" }, h("span", { class: "small faint mono" }, "Reply")),
+              h("div", { class: "pg-reply" }, text));
+            text.appendData(answer);
+          }
+        };
+        return { node, append };
+      };
+
+      // The gateway writes whole SSE events. The first write can include the
+      // preamble as well as the first delta, including on translated routes.
+      const appendChunk = (reply, chunk) => {
+        for (const frame of chunk.split(/\r?\n\r?\n/)) {
+          const data = frame.split(/\r?\n/).filter((line) => line.startsWith("data:"))
+            .map((line) => line.slice(5).replace(/^ /, "")).join("\n");
+          if (!data || data.trim() === "[DONE]") continue;
+          reply.append(JSON.parse(data)?.choices?.[0]?.delta);
+        }
+      };
+
       const send = async () => {
-        if (busy) return;
+        if (activeRequest) return;
         errEl.hide();
         const comboID = parseInt(comboSel.value) || 0;
         const keyID = parseInt(keySel.value) || 0;
         if (!comboID) { errEl.show("Select a combo."); return; }
         if (!keyID) { errEl.show("Select an API key to test with."); return; }
-        busy = true;
+        if (!maxTokensIn.reportValidity()) return;
+        const body = {
+          combo_id: comboID,
+          endpoint_key_id: keyID,
+          provider_key_id: parseInt(provSel.value) || 0,
+          message: msgIn.value.trim(),
+          stream: streamIn.checked,
+        };
+        if (maxTokensIn.value !== "") body.max_tokens = maxTokensIn.valueAsNumber;
+
+        const controller = new AbortController();
+        activeRequest = controller;
+        const cancel = () => controller.abort();
+        window.addEventListener("hashchange", cancel, { once: true });
+        const fields = [comboSel, provSel, keySel, msgIn, streamIn, maxTokensIn];
+        for (const field of fields) field.disabled = true;
         FG.withSpinner(sendBtn, true, "Sending…");
+        stopBtn.classList.remove("hidden");
+        const reply = makeReply();
+        const pending = h("div", { class: "small muted", role: "status" },
+          body.stream ? "Waiting for the first token…" : "Waiting for a reply…");
+        latEl.replaceChildren();
+        resultEl.replaceChildren(pending, reply.node);
         try {
-          lastResult = await api.post("/playground/chat", {
-            combo_id: comboID,
-            endpoint_key_id: keyID,
-            provider_key_id: parseInt(provSel.value) || 0,
-            message: msgIn.value.trim(),
-          });
-          if (gen !== FG.renderGen) return;
-          renderResult();
+          let result;
+          if (body.stream) {
+            await api.postLines("/playground/chat", body, controller.signal, (line) => {
+              if (line.result) {
+                result = line.result;
+              } else if (line.chunk) {
+                pending.textContent = "Streaming…";
+                appendChunk(reply, line.chunk);
+              }
+            });
+            if (!result) throw new Error("The stream ended before the gateway report arrived.");
+          } else {
+            result = await api.post("/playground/chat", body, controller.signal);
+          }
+          if (gen === FG.renderGen) renderResult(result, reply);
         } catch (ex) {
           if (gen !== FG.renderGen) return;
-          errEl.show(ex.message);
+          pending.textContent = controller.signal.aborted ? "Stopped" : "Request interrupted";
+          if (!controller.signal.aborted) errEl.show(ex.message);
         } finally {
-          busy = false;
+          window.removeEventListener("hashchange", cancel);
+          controller.abort();
+          activeRequest = null;
+          for (const field of fields) field.disabled = false;
+          stopBtn.classList.add("hidden");
           FG.withSpinner(sendBtn, false);
         }
       };
@@ -2587,31 +2661,27 @@
         h("div", { class: "pg-block-head" }, h("span", { class: "small faint mono" }, label)),
         h("pre", { class: "example-code pg-pre" }, pretty(text)));
 
-      // the playground speaks OpenAI chat to the gateway, so the client
-      // response is always an OpenAI envelope (or the gateway error form)
-      const replyOf = (r) => {
-        try {
-          const j = JSON.parse(r.response_body);
-          const c = j && j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content;
-          if (typeof c === "string") return c;
-          if (j && j.error && j.error.message) return j.error.message;
-        } catch (_) { /* non-JSON body */ }
-        return null;
-      };
-
-      const renderResult = () => {
-        const r = lastResult;
-        if (!r) return;
+      const renderResult = (r, reply) => {
+        let errorMessage = "";
+        if (r.content_type !== "text/event-stream") {
+          try {
+            const response = JSON.parse(r.response_body);
+            reply.append(response.choices?.[0]?.message);
+            errorMessage = response.error?.message || "";
+          } catch (_) { /* Raw provider output is shown below. */ }
+        }
         resultEl.replaceChildren();
         latEl.replaceChildren();
         const attempts = r.attempts || [];
         const last = attempts.length ? attempts[attempts.length - 1] : null;
-        latEl.append(
-          FG.badge("HTTP " + r.status, r.status >= 200 && r.status < 400 ? "success" : "error", false),
+        latEl.append(...[
+          FG.badge("HTTP " + r.status, r.ok ? "success" : "error", false),
+          r.stream ? FG.badge(r.ok ? "Stream complete" : "Stream failed", r.ok ? "success" : "error", false) : null,
           h("span", { class: "chip accent" }, "gateway " + r.gateway_ms + " ms"),
-          last ? h("span", { class: "chip" }, "upstream first byte " + last.ttfb_ms + " ms") : null,
+          last ? h("span", { class: "chip" }, (r.content_type === "text/event-stream" ? "first token " : "upstream first byte ") + last.ttfb_ms + " ms") : null,
           last ? h("span", { class: "chip" }, "upstream total " + last.total_ms + " ms") : null,
-          h("span", { class: "chip" }, attempts.length + " attempt" + (attempts.length === 1 ? "" : "s")));
+          h("span", { class: "chip" }, attempts.length + " attempt" + (attempts.length === 1 ? "" : "s")),
+        ].filter(Boolean));
 
         const parts = [];
         if (r.route_note) parts.push(h("div", { class: "error-text", style: { margin: "0" } }, r.route_note));
@@ -2657,10 +2727,9 @@
           if (why) parts.push(h("div", { class: "error-text", style: { margin: "10px 0 0" } }, why));
         }
 
-        const reply = replyOf(r);
-        if (reply !== null) {
-          parts.push(h("div", { class: "pg-block-head" }, h("span", { class: "small faint mono" }, "Reply")));
-          parts.push(h("div", { class: "pg-reply" }, reply));
+        if (reply.node.childElementCount) parts.push(reply.node);
+        if (!r.ok && (errorMessage || last?.err)) {
+          parts.push(h("div", { class: "error-text" }, errorMessage || last.err));
         }
 
         // per-attempt raw upstream traffic
@@ -2678,7 +2747,7 @@
           const body = [
             codeBlock("Raw request — POST " + a.url, a.request_body),
             a.response_body ? codeBlock("Raw output" + (a.truncated ? " (capped at 64 KB)" : ""), a.response_body) : null,
-            a.err ? h("div", { class: "error-text", style: { margin: "8px 12px" } }, a.err) : null,
+            a.err && a !== last ? h("div", { class: "error-text", style: { margin: "8px 12px" } }, a.err) : null,
           ];
           parts.push(h("div", { class: "pg-attempt" }, head, ...body));
         }
@@ -2695,7 +2764,7 @@
             h("span", { class: "small muted" }, "POST /v1/chat/completions · " + (r.endpoint_key_name || "API key")),
             h("span", { class: "small faint mono" }, "resolved via " + (r.resolved_combo || "?"))),
           codeBlock("Request the gateway received (Authorization header redacted server-side)", r.client_request),
-          codeBlock("Response the gateway returned" + (r.content_type ? " · " + r.content_type : ""), r.response_body)));
+          codeBlock("Response the gateway returned" + (r.content_type ? " · " + r.content_type : "") + (r.truncated ? " (capped at 64 KB)" : ""), r.response_body)));
 
         resultEl.append(...parts);
       };
@@ -2707,15 +2776,17 @@
           h("div", null, h("h1", null, "Playground"), h("p", null, FG.pages.playground.sub))),
         h("div", { class: "pg-grid" },
           h("div", { class: "card", style: { padding: "16px" } },
-            h("div", { class: "card-title", style: { marginBottom: "4px" } }, h("h3", null, "Chat")),
+            h("div", { class: "card-title" }, h("h3", null, "Chat"),
+              h("label", { class: "pg-stream" }, "Stream", streamIn)),
             FG.field("Combo", comboSel, "The route to exercise. The request asks for the combo's served model."),
             FG.field("Provider key", provSel, "Pin one upstream key for a deterministic test, or let the combo strategy pick."),
             FG.field("API key", keySel, "The client key the request authenticates with — limits, quota and allowlist all apply."),
             FG.field("Message", msgIn, "Sent as one user message. Empty defaults to \"Hello\"."),
+            FG.field("Max output tokens", maxTokensIn, "Clear to use the provider default."),
             errEl,
-            h("div", { class: "form-row", style: { marginBottom: "8px" } }, sendBtn),
+            h("div", { class: "form-row", style: { marginBottom: "8px" } }, sendBtn, stopBtn),
             h("div", { class: "hint" },
-              "Real request: it consumes provider quota, counts toward the API key's limits, and appears in usage stats.")),
+              "Each request uses provider quota and counts toward this API key’s limits.")),
           h("div", { class: "card", style: { padding: "16px" } },
             h("div", { class: "card-title" }, h("h3", null, "Round trip"), h("div", { class: "side" }, latEl)),
             resultEl)));

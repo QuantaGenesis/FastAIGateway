@@ -5,8 +5,9 @@ window.FG = window.FG || {};
 FG.api = (() => {
   let onUnauthorized = () => {};
 
-  async function fetchResponse(method, path, body, signal) {
+  async function fetchResponse(method, path, body, signal, accept) {
     const opts = { method, headers: {}, credentials: "same-origin", signal };
+    if (accept) opts.headers.Accept = accept;
     if (body !== undefined) {
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(body);
@@ -28,8 +29,8 @@ FG.api = (() => {
     return res;
   }
 
-  async function request(method, path, body) {
-    const res = await fetchResponse(method, path, body);
+  async function request(method, path, body, signal) {
+    const res = await fetchResponse(method, path, body, signal);
     const text = await res.text();
     return text ? JSON.parse(text) : null;
   }
@@ -41,9 +42,9 @@ FG.api = (() => {
   return {
     setUnauthorizedHandler(fn) { onUnauthorized = fn; },
     get: (p) => request("GET", p),
-    post: (p, b) => request("POST", p, b ?? {}),
+    post: (p, b, signal) => request("POST", p, b ?? {}, signal),
     async postLines(path, body, signal, onResult) {
-      const res = await fetchResponse("POST", path, body, signal);
+      const res = await fetchResponse("POST", path, body, signal, "application/x-ndjson");
       const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
       let pending = "";
       try {

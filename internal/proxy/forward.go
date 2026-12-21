@@ -192,6 +192,10 @@ func classifyUpstreamError(raw json.RawMessage, data []byte) *upstreamFailure {
 }
 func forwardStream(ri *reqInfo, proto string, resp *http.Response, start time.Time, timer *time.Timer, res *route.AttemptResult) (int64, int64, error) {
 	if !strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+		if ri.debug != nil {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, debugCaptureLimit+1))
+			ri.debug.CaptureResponse(body)
+		}
 		return 0, 0, fmt.Errorf("expected an upstream SSE response")
 	}
 	var reported tokens.Accumulator
@@ -254,6 +258,9 @@ func forwardStream(ri *reqInfo, proto string, resp *http.Response, start time.Ti
 		}
 		if err != nil {
 			return fail(fmt.Errorf("upstream stream interrupted: %w", err), nil)
+		}
+		if ri.debug != nil {
+			ri.debug.CaptureResponse(frame)
 		}
 		done := bytes.Equal(data, []byte("[DONE]"))
 		// Clear reused elements: encoding/json preserves omitted struct fields.

@@ -66,7 +66,7 @@ func (c *DebugCapture) Begin(provider, protocol, model string, keyID int64, url 
 		return nil
 	}
 	a := &DebugAttempt{Provider: provider, Protocol: protocol, Model: model, KeyID: keyID, URL: url}
-	a.RequestBody, a.Truncated = cappedCopy(body)
+	a.RequestBody, a.Truncated = appendCaptured(nil, body, false)
 	c.mu.Lock()
 	c.attempts = append(c.attempts, a)
 	c.cur = a
@@ -74,8 +74,8 @@ func (c *DebugCapture) Begin(provider, protocol, model string, keyID int64, url 
 	return a
 }
 
-// CaptureResponse stores the raw upstream response body of the current
-// attempt (the body before any client-protocol translation).
+// CaptureResponse records the upstream body before translation. A stream
+// arrives one complete event at a time, including the failed attempts.
 func (c *DebugCapture) CaptureResponse(body []byte) {
 	if c == nil {
 		return
@@ -85,7 +85,7 @@ func (c *DebugCapture) CaptureResponse(body []byte) {
 	if c.cur == nil {
 		return
 	}
-	c.cur.ResponseBody, c.cur.Truncated = cappedCopy(body)
+	c.cur.ResponseBody, c.cur.Truncated = appendCaptured(c.cur.ResponseBody, body, c.cur.Truncated)
 }
 
 // Finish seals the current attempt with its outcome and timings.
@@ -115,25 +115,40 @@ func (c *DebugCapture) Attempts() []*DebugAttempt {
 	return append([]*DebugAttempt(nil), c.attempts...)
 }
 
-func cappedCopy(b []byte) (out []byte, truncated bool) {
-	if len(b) > debugCaptureLimit {
-		return append([]byte(nil), b[:debugCaptureLimit]...), true
-	}
-	return append([]byte(nil), b...), false
+func appendCaptured(dst, data []byte, truncated bool) ([]byte, bool) {
+	n := min(len(data), debugCaptureLimit-len(dst))
+	return append(dst, data[:n]...), truncated || n < len(data)
 }
 
 // captureWriter is the client side of an in-process playground request: it
 // records status, headers, and the exact bytes handleChat writes.
 type captureWriter struct {
-	hdr  http.Header
-	buf  bytes.Buffer
-	code int
+	hdr       http.Header
+	body      []byte
+	code      int
+	truncated bool
+	onChunk   func([]byte) error
 }
 
-func (w *captureWriter) Header() http.Header         { return w.hdr }
-func (w *captureWriter) Write(b []byte) (int, error) { return w.buf.Write(b) }
-func (w *captureWriter) WriteHeader(code int)        { w.code = code }
-func (w *captureWriter) Flush()                      {}
+func (w *captureWriter) Header() http.Header  { return w.hdr }
+func (w *captureWriter) WriteHeader(code int) { w.code = code }
+func (w *captureWriter) Flush()               {}
+
+// Only delivered bytes reach the browser. In particular, a failed upstream's
+// preamble stays in its attempt log even if the next upstream succeeds.
+func (w *captureWriter) Write(b []byte) (int, error) {
+	if w.hdr.Get("Content-Type") != "text/event-stream" {
+		w.body = append(w.body, b...)
+		return len(b), nil
+	}
+	w.body, w.truncated = appendCaptured(w.body, b, w.truncated)
+	if w.onChunk != nil {
+		if err := w.onChunk(b); err != nil {
+			return 0, err
+		}
+	}
+	return len(b), nil
+}
 
 // PlaygroundAttempt is the playground JSON view of one upstream attempt.
 type PlaygroundAttempt struct {
@@ -157,6 +172,7 @@ type PlaygroundResult struct {
 	Status          int                 `json:"status"` // status the gateway returned
 	ContentType     string              `json:"content_type,omitempty"`
 	ResponseBody    string              `json:"response_body"`
+	Truncated       bool                `json:"truncated,omitempty"`
 	GatewayMS       int64               `json:"gateway_ms"` // end-to-end through the gateway
 	ResolvedComboID int64               `json:"resolved_combo_id"`
 	Attempts        []PlaygroundAttempt `json:"attempts"`
@@ -167,8 +183,8 @@ type PlaygroundResult struct {
 // translation) and captures the raw upstream traffic. apiKey is the
 // plaintext system (endpoint) key; it is used only for the Authorization
 // header and never included in the result. pinKeyID, when non-zero, pins the
-// upstream provider key. body is an OpenAI chat-completions JSON body.
-func (g *Gateway) PlaygroundChat(ctx context.Context, apiKey string, body []byte, pinKeyID int64) (*PlaygroundResult, error) {
+// upstream provider key. onChunk receives committed OpenAI SSE frames.
+func (g *Gateway) PlaygroundChat(ctx context.Context, apiKey string, body []byte, pinKeyID int64, onChunk func([]byte) error) (*PlaygroundResult, error) {
 	dbg := &DebugCapture{KeyPin: pinKeyID}
 	req, err := http.NewRequestWithContext(context.WithValue(ctx, debugCtxKey, dbg),
 		http.MethodPost, "http://fastgateway.internal/v1/chat/completions", bytes.NewReader(body))
@@ -178,14 +194,15 @@ func (g *Gateway) PlaygroundChat(ctx context.Context, apiKey string, body []byte
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 
-	rec := &captureWriter{hdr: make(http.Header)}
+	rec := &captureWriter{hdr: make(http.Header), onChunk: onChunk}
 	start := time.Now()
 	g.handleChat("openai")(rec, req)
 
 	res := &PlaygroundResult{
 		Status:          rec.code,
 		ContentType:     rec.hdr.Get("Content-Type"),
-		ResponseBody:    rec.buf.String(),
+		ResponseBody:    string(rec.body),
+		Truncated:       rec.truncated,
 		GatewayMS:       time.Since(start).Milliseconds(),
 		ResolvedComboID: dbg.ResolvedComboID,
 		Attempts:        make([]PlaygroundAttempt, 0, len(dbg.attempts)),

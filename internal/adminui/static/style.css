@@ -658,6 +658,22 @@ code, .mono { font-family: var(--mono); font-size: 12px; }
 
 /* ---------- playground ---------- */
 .pg-grid { display: grid; grid-template-columns: 380px minmax(0, 1fr); gap: 16px; align-items: start; }
+.pg-grid > .card { min-width: 0; margin-top: 0; overflow-wrap: anywhere; }
+.pg-stream { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; }
+.pg-stream input {
+  appearance: none; display: flex; align-items: center; padding: 2px; margin: 0;
+  width: 34px; height: 20px; border: 1px solid var(--border-strong); border-radius: 12px;
+  background: var(--surface-3); cursor: pointer;
+}
+.pg-stream input::before {
+  content: ""; width: 14px; height: 14px; border-radius: 50%; background: var(--muted);
+}
+.pg-stream input:checked { background: var(--primary); border-color: var(--primary); }
+.pg-stream input:checked::before { transform: translateX(14px); background: var(--primary-fg); }
+.pg-stream input:focus-visible { outline: 2px solid var(--primary); outline-offset: 3px; }
+.pg-stream input:disabled { cursor: wait; opacity: .65; }
+.pg-reasoning summary { cursor: pointer; color: var(--muted); font-size: 12px; padding: 10px 12px; }
+.pg-reasoning .pg-reply { max-height: 220px; overflow: auto; }
 .pg-lat { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 .pg-keyline { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 12px 0 0; }
 .pg-poolline { flex-basis: 100%; font-size: 11px; color: var(--faint); line-height: 1.6; word-break: break-word; }

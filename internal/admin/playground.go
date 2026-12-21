@@ -60,8 +60,10 @@ type playgroundAttemptView struct {
 }
 
 type playgroundView struct {
-	OK            bool                    `json:"ok"` // the gateway delivered a 2xx to the client
+	OK            bool                    `json:"ok"` // includes stream completion after HTTP headers
 	Status        int                     `json:"status"`
+	Stream        bool                    `json:"stream"`
+	Truncated     bool                    `json:"truncated,omitempty"`
 	ContentType   string                  `json:"content_type,omitempty"`
 	ResponseBody  string                  `json:"response_body"`
 	GatewayMS     int64                   `json:"gateway_ms"`
@@ -88,8 +90,14 @@ func (a *Admin) handlePlaygroundChat(w http.ResponseWriter, r *http.Request) {
 		EndpointKeyID int64  `json:"endpoint_key_id"`
 		ProviderKeyID int64  `json:"provider_key_id"` // 0 = let the combo strategy pick
 		Message       string `json:"message"`
+		Stream        bool   `json:"stream"`
+		MaxTokens     *int   `json:"max_tokens"`
 	}
 	if !jsonBody(w, r, &req) {
+		return
+	}
+	if req.MaxTokens != nil && *req.MaxTokens < 1 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "max_tokens must be a positive integer"})
 		return
 	}
 	snap := a.Mgr.Load()
@@ -140,15 +148,40 @@ func (a *Admin) handlePlaygroundChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// the exact request a client would send for this combo
-	body, err := json.Marshal(map[string]any{
+	payload := map[string]any{
 		"model":    combo.Serves,
 		"messages": []map[string]any{{"role": "user", "content": msg}},
-	})
+		"stream":   req.Stream,
+	}
+	if req.MaxTokens != nil {
+		payload["max_tokens"] = *req.MaxTokens
+	}
+	body, err := json.Marshal(payload)
 	if err != nil {
 		errJSON(w, err)
 		return
 	}
-	res, err := a.Gateway.PlaygroundChat(r.Context(), string(raw), body, req.ProviderKeyID)
+	// Keep the regular JSON report for clients that only want to inspect a
+	// stream after it finishes. The UI opts into live delivery over NDJSON.
+	w.Header().Set("Cache-Control", "no-store")
+	var onChunk func([]byte) error
+	if req.Stream && r.Header.Get("Accept") == "application/x-ndjson" {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.Header().Set("X-Accel-Buffering", "no")
+		enc := json.NewEncoder(w)
+		controller := http.NewResponseController(w)
+		onChunk = func(b []byte) error {
+			_ = controller.SetWriteDeadline(time.Now().Add(30 * time.Second))
+			defer controller.SetWriteDeadline(time.Time{})
+			if err := enc.Encode(struct {
+				Chunk string `json:"chunk"`
+			}{string(b)}); err != nil {
+				return err
+			}
+			return controller.Flush()
+		}
+	}
+	res, err := a.Gateway.PlaygroundChat(r.Context(), string(raw), body, req.ProviderKeyID, onChunk)
 	if err != nil {
 		errJSON(w, err)
 		return
@@ -156,12 +189,17 @@ func (a *Admin) handlePlaygroundChat(w http.ResponseWriter, r *http.Request) {
 
 	out := playgroundView{
 		OK: res.Status >= 200 && res.Status < 300, Status: res.Status,
+		Stream: req.Stream, Truncated: res.Truncated,
 		ContentType: res.ContentType, ResponseBody: res.ResponseBody, GatewayMS: res.GatewayMS,
 		ComboID: combo.ID, ComboName: combo.Name, Serves: combo.Serves,
 		EndpointKeyID: ep.ID, EndpointName: ep.Name,
 		PinnedKeyID: req.ProviderKeyID, Message: msg,
 		ClientRequest: string(body),
 		Attempts:      make([]playgroundAttemptView, 0, len(res.Attempts)),
+	}
+	// A committed SSE response retains HTTP 200 even on a later failure.
+	if n := len(res.Attempts); n > 0 && res.Attempts[n-1].Err != "" {
+		out.OK = false
 	}
 
 	// the combo that actually served (falls back to the selection when the
@@ -227,6 +265,13 @@ func (a *Admin) handlePlaygroundChat(w http.ResponseWriter, r *http.Request) {
 			v.KeyName = k.Name
 		}
 		out.Attempts = append(out.Attempts, v)
+	}
+	if r.Context().Err() != nil {
+		return
+	}
+	if onChunk != nil {
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": out})
+		return
 	}
 	writeJSON(w, http.StatusOK, out)
 }

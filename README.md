@@ -95,6 +95,17 @@ If you set `listen` in `config.yaml`, use that port.
 2. Create a combo and set the model name clients will request.
 3. Create a client key under **API Keys** and use **Request examples** to copy a request.
 
+### Test a combo in Playground
+
+Select a combo and client API key. Turn on **Stream** to see the reply as it
+arrives, or leave it off to receive a single JSON response. **Stop** cancels
+the request. The report shows each provider attempt and the gateway exchange.
+Raw stream previews are capped at 64 KiB each.
+
+**Max output tokens** starts at 4,096 in Playground. Clear it to use the
+provider default. If a provider rejects a non-streaming request because its
+default exceeds the output limit, set a smaller value or turn on **Stream**.
+
 ### Logs and retention
 
 | Data | Default retention |
