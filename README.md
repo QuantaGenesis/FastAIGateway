@@ -221,3 +221,9 @@ registry, and the same multi-select delete is available for client API keys.
 If the proxy intercepts TLS and re-presents the target with its own
 certificate (the `curl -k` case), enable **Skip TLS verification** on that
 proxy only.
+
+## License
+
+Fast AI gateway is available under the [MIT License](LICENSE). You can use,
+modify, and distribute it, including in commercial products. Keep the copyright
+and license notices with copies or substantial portions of the software.
