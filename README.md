@@ -95,6 +95,35 @@ If you set `listen` in `config.yaml`, use that port.
 2. Create a combo and set the model name clients will request.
 3. Create a client key under **API Keys** and use **Request examples** to copy a request.
 
+### Sync a provider's models
+
+Under **Providers**, open a provider and choose **Fetch models**. Each fetch
+syncs that provider's catalog with the models visible to its first available
+API key. If keys have different model access, use separate providers for them.
+
+- **Manual models are always kept during sync.** Use **Add model** for a
+  promotional ID the provider omits, or **Mark manual** to keep an existing
+  fetched model. The lock in the **Source** column marks protected models.
+  They stay manual even if the provider lists the same ID later. Choose
+  **Use provider list** to let future fetches remove the model again.
+- New IDs are added as enabled **Fetched** models. Existing IDs keep their
+  prices, context window, enabled state and combo steps.
+- Only missing **Fetched** models and their combo steps are deleted. A combo
+  with no steps stays editable and stops serving requests. Add a step to
+  route to a replacement model.
+- The gateway reads all pages before applying changes in one transaction.
+  A failed request or invalid response leaves the catalog unchanged. An empty
+  list requires separate confirmation before clearing fetched models.
+
+The admin API uses `POST /admin/api/providers/{id}/models/fetch`. It returns
+`total` (unique upstream IDs), `manual_kept` (manual IDs absent upstream),
+`created`, `deleted` and `removed_steps`. The final catalog size is
+`total + manual_kept`. If an empty list would remove fetched models, the API
+returns HTTP 412. Retry with `?allow_empty=true` to fetch again and allow an
+empty result. To change a model's sync behavior, send
+`PUT /admin/api/models/{id}/source` with `{"source":"manual"}` or
+`{"source":"fetched"}`.
+
 ### Test a combo in Playground
 
 Select a combo and client API key. Turn on **Stream** to see the reply as it

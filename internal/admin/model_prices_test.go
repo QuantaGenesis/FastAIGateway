@@ -29,7 +29,7 @@ func TestModelCachePriceUpdates(t *testing.T) {
 		{`,"cache_write_price":null`, nil},
 	} {
 		doReq(t, mux, "PUT", path, "{"+base+tc.extra+"}", true, 200)
-		if _, err := st.UpsertFetchedModels([]store.Model{{ProviderID: p.ID, Name: "model"}}); err != nil {
+		if _, err := st.SyncProviderModels(p.ID, []string{"model"}, false); err != nil {
 			t.Fatal(err)
 		}
 		ms, err := st.ListProviderModels(p.ID)

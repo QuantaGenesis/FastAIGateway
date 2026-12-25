@@ -38,6 +38,8 @@ type Admin struct {
 	Sticky  *route.StickyCache
 	Gateway *proxy.Gateway // the running gateway; drives the playground
 
+	modelFetches sync.Map // provider ID -> struct{} while fetching and publishing
+
 	mu         sync.Mutex
 	sessions   map[string]adminSession
 	loginFails map[string]*failWindow
@@ -163,6 +165,7 @@ func (a *Admin) Register(mux *http.ServeMux) {
 	auth("GET /admin/api/models", a.handleListModels)
 	auth("POST /admin/api/models", a.handleCreateModel)
 	auth("PUT /admin/api/models/{id}", a.handleUpdateModel)
+	auth("PUT /admin/api/models/{id}/source", a.handleSetModelSource)
 	auth("DELETE /admin/api/models/{id}", a.handleDeleteModel)
 	auth("GET /admin/api/providers/{id}/models", a.handleListProviderModels)
 	auth("GET /admin/api/combos", a.handleListCombos)
@@ -1147,6 +1150,7 @@ func (a *Admin) handleCreateModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m.Enabled = true
+	m.Source = "manual"
 	if err := a.St.CreateModel(&m); err != nil {
 		errJSON(w, err)
 		return
@@ -1193,6 +1197,30 @@ func (a *Admin) handleUpdateModel(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, m)
 }
 
+func (a *Admin) handleSetModelSource(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r, "id")
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad id"})
+		return
+	}
+	var req struct {
+		Source string `json:"source"`
+	}
+	if !jsonBody(w, r, &req) {
+		return
+	}
+	if req.Source != "manual" && req.Source != "fetched" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "source must be manual or fetched"})
+		return
+	}
+	if err := a.St.SetModelSource(id, req.Source); err != nil {
+		errJSON(w, err)
+		return
+	}
+	// Only catalog sync uses the source. Routing and prices are unchanged.
+	writeJSON(w, http.StatusOK, req)
+}
+
 func (a *Admin) handleDeleteModel(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r, "id")
 	if !ok {
@@ -1208,87 +1236,6 @@ func (a *Admin) handleDeleteModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-}
-
-// model fetch: call the provider's /v1/models with its first active key and
-// upsert model rows (source='fetched').
-
-type fetchModelsResp struct {
-	Data []struct {
-		ID string `json:"id"`
-	} `json:"data"`
-}
-
-func (a *Admin) handleFetchModels(w http.ResponseWriter, r *http.Request) {
-	pid, ok := pathID(r, "id")
-	if !ok {
-		http.Error(w, `{"error":"bad id"}`, http.StatusBadRequest)
-		return
-	}
-	snap := a.Mgr.Load()
-	p := snap.Providers[pid]
-	if p == nil {
-		errJSON(w, store.ErrNotFound)
-		return
-	}
-	nowMS := time.Now().UnixMilli()
-	var key *state.Key
-	for _, k := range p.Keys {
-		if k.Available(nowMS) {
-			key = k
-			break
-		}
-	}
-	if key == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "no active key for provider"})
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.URL("/v1/models"), nil)
-	if err != nil {
-		errJSON(w, err)
-		return
-	}
-	p.SetHeaders(req, key.Plaintext, nil)
-	// follow the provider's egress pool (same path as the proxy hot path)
-	fetchClient, _ := p.PickClient(time.Now().UnixMilli())
-	if fetchClient == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "configured proxy pool has no usable members"})
-		return
-	}
-	resp, err := fetchClient.Do(req)
-	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
-		return
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		writeJSON(w, resp.StatusCode, map[string]string{"error": "upstream /v1/models returned " + resp.Status})
-		return
-	}
-	var fr fetchModelsResp
-	if err := json.NewDecoder(resp.Body).Decode(&fr); err != nil {
-		errJSON(w, err)
-		return
-	}
-	var ms []store.Model
-	for _, d := range fr.Data {
-		if d.ID == "" {
-			continue
-		}
-		ms = append(ms, store.Model{Name: d.ID, ProviderID: pid, Enabled: true})
-	}
-	created, err := a.St.UpsertFetchedModels(ms)
-	if err != nil {
-		errJSON(w, err)
-		return
-	}
-	if err := a.rebuild(); err != nil {
-		errJSON(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "created": created, "total": len(ms)})
 }
 
 // ---- combos ----

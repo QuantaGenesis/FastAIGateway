@@ -1219,6 +1219,7 @@
                 cache_read_price: readPrice.value === "" ? null : readPrice.valueAsNumber,
                 cache_write_price: writePrice.value === "" ? null : writePrice.valueAsNumber };
               delete body.created_at;
+              delete body.source;
               try {
                 await api.put("/models/" + m.id, body);
                 Object.assign(m, body);
@@ -1228,11 +1229,43 @@
               }
             };
             fields.forEach((el) => el.addEventListener("change", savePrice));
+            const source = h("td");
+            const toggleSource = h("button", { class: "btn sm", type: "button" });
+            const showSource = () => {
+              const manual = m.source === "manual";
+              const badge = FG.badge(m.source, manual ? "success" : "info", false);
+              if (manual) {
+                badge.prepend(FG.icons.lock());
+                badge.title = "Kept on every fetch, even when the provider omits this model.";
+              }
+              source.replaceChildren(badge);
+              toggleSource.textContent = manual ? "Use provider list" : "Mark manual";
+              toggleSource.title = manual ? "Allow future fetches to remove this model" : "Keep this model on every fetch";
+            };
+            showSource();
+            toggleSource.addEventListener("click", async () => {
+              const manual = m.source === "manual";
+              if (manual && !(await FG.confirm("Use provider list?",
+                `If the provider omits "${m.name}" on a future fetch, the gateway will delete it and its combo steps.`,
+                "Use provider list"))) return;
+              FG.withSpinner(toggleSource, true, "Saving…");
+              try {
+                const r = await api.put(`/models/${m.id}/source`, { source: manual ? "fetched" : "manual" });
+                m.source = r.source;
+                FG.toast(manual ? `${m.name} now follows the provider list` : `${m.name} will be kept on every fetch`, "success");
+              } catch (ex) {
+                FG.toast("Update failed: " + ex.message, "error");
+              } finally {
+                FG.withSpinner(toggleSource, false);
+                showSource();
+              }
+            });
             table.append(h("tr", null,
               h("td", { class: "mono", style: { fontWeight: "600" } }, m.name),
               ...fields.map((el) => h("td", { class: "num" }, el)),
-              h("td", null, FG.badge(m.source, m.source === "fetched" ? "info" : "", false)),
-              h("td", { style: { textAlign: "right" } },
+              source,
+              h("td", { style: { textAlign: "right", whiteSpace: "nowrap" } },
+                toggleSource, " ",
                 h("button", {
                   class: "btn sm danger", type: "button", title: "Delete model", onclick: async () => {
                     if (!(await FG.confirm("Delete model", `Delete "${m.name}"? Combos using it will drop this step.`, "Delete"))) return;
@@ -1244,14 +1277,32 @@
           }
         };
 
+        const fetchModels = async (allowEmpty = false) => {
+          FG.withSpinner(fetchBtn, true, "Fetching…");
+          try {
+            const r = await api.post(`/providers/${p.id}/models/fetch${allowEmpty ? "?allow_empty=true" : ""}`);
+            const steps = r.removed_steps ? ` · ${r.removed_steps} combo step${r.removed_steps === 1 ? "" : "s"} removed` : "";
+            const total = r.total + r.manual_kept;
+            const kept = r.manual_kept ? ` · ${r.manual_kept} manual kept` : "";
+            FG.toast(`${total} model${total === 1 ? "" : "s"} · ${r.created} added · ${r.deleted} removed${kept}${steps}`, "success");
+            await load();
+          } catch (ex) {
+            FG.withSpinner(fetchBtn, false);
+            if (ex.status === 412 && !allowEmpty) {
+              if (await FG.confirm("Empty model list",
+                `${p.name} returned no models. Fetch again and remove all fetched models and their combo steps if the list is still empty? Manual models will stay.`,
+                "Fetch again")) await fetchModels(true);
+              return;
+            }
+            FG.toast("Fetch failed: " + ex.message, "error");
+          }
+        };
         const fetchBtn = h("button", {
           class: "btn sm primary", type: "button", onclick: async () => {
-            FG.withSpinner(fetchBtn, true, "Fetching…");
-            try {
-              const r = await api.post(`/providers/${p.id}/models/fetch`);
-              FG.toast(`Fetched ${r.total} models (${r.created} new)`, "success");
-              await load();
-            } catch (ex) { FG.toast("Fetch failed: " + ex.message, "error"); FG.withSpinner(fetchBtn, false); }
+            if (models.some((m) => m.source === "fetched") && !(await FG.confirm(`Sync models for ${p.name}?`,
+              "The first available API key determines the list. Fetched models missing from it will be deleted along with their combo steps. Manual models will stay.",
+              "Sync models"))) return;
+            await fetchModels();
           },
         }, FG.icons.refresh(), " Fetch models");
 
@@ -1272,7 +1323,7 @@
           });
           const modal = FG.modal("Add model — " + p.name,
             h("div", null,
-              FG.field("Model name", name, "The upstream model id, e.g. gpt-4o or claude-sonnet-4-5."),
+              FG.field("Model name", name, "Enter the upstream model ID. Manual models stay in the catalog on every fetch."),
               err),
             [h("button", { class: "btn ghost", type: "button", onclick: () => modal.close() }, "Cancel"), save]);
         };
@@ -1845,6 +1896,7 @@
       const stepChips = (c) => {
         const out = [];
         const steps = c.steps || [];
+        if (!steps.length) return [FG.badge("No steps · edit to restore routing", "warning")];
         steps.forEach((st, idx) => {
           if (idx > 0) out.push(h("span", { class: "combo-step-arrow" }, "→"));
           const keys = (st.key_ids || []).length

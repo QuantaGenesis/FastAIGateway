@@ -475,51 +475,34 @@ func (s *Store) listModels(filter string, args ...any) ([]Model, error) {
 	return out, rows.Err()
 }
 
+// reserveModelIDs returns the first of n consecutive IDs in this transaction.
+func reserveModelIDs(tx *sql.Tx, n int) (int64, error) {
+	var last int64
+	err := tx.QueryRow("UPDATE model_sequence SET last_id=last_id+? WHERE id=1 RETURNING last_id", n).Scan(&last)
+	return last - int64(n) + 1, err
+}
+
 func (s *Store) CreateModel(m *Model) error {
 	if m.Source == "" {
 		m.Source = "manual"
 	}
-	res, err := s.db.Exec(`INSERT INTO models(provider_id,name,enabled,source,input_price,output_price,cache_read_price,cache_write_price,context_window,created_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?)`,
-		m.ProviderID, m.Name, m.Enabled, m.Source, m.InputPrice, m.OutputPrice, m.CacheReadPrice, m.CacheWritePrice, m.ContextWindow, now())
-	if err != nil {
-		return err
-	}
-	m.ID, _ = res.LastInsertId()
-	m.CreatedAt = now()
-	return nil
-}
-
-// UpsertFetchedModels inserts fetched catalog entries that don't already
-// exist for the provider. Returns the number created.
-func (s *Store) UpsertFetchedModels(ms []Model) (int, error) {
-	created := 0
+	created := now()
+	var id int64
 	err := s.tx(func(tx *sql.Tx) error {
-		stmt, err := tx.Prepare(`INSERT INTO models(provider_id,name,enabled,source,input_price,output_price,context_window,created_at)
-			VALUES(?,?,1,'fetched',?,?,?,?)
-			ON CONFLICT(provider_id,name) DO UPDATE SET
-				input_price=CASE WHEN excluded.input_price>0 THEN excluded.input_price ELSE models.input_price END,
-				output_price=CASE WHEN excluded.output_price>0 THEN excluded.output_price ELSE models.output_price END`)
+		var err error
+		id, err = reserveModelIDs(tx, 1)
 		if err != nil {
 			return err
 		}
-		defer stmt.Close()
-		for _, m := range ms {
-			var exists int
-			if err := tx.QueryRow(`SELECT 1 FROM models WHERE provider_id=? AND name=?`, m.ProviderID, m.Name).Scan(&exists); err == nil {
-				if _, err := stmt.Exec(m.ProviderID, m.Name, m.InputPrice, m.OutputPrice, m.ContextWindow, now()); err != nil {
-					return err
-				}
-				continue // already in the catalog; prices may have been refreshed
-			}
-			if _, err := stmt.Exec(m.ProviderID, m.Name, m.InputPrice, m.OutputPrice, m.ContextWindow, now()); err != nil {
-				return err
-			}
-			created++
-		}
-		return nil
+		_, err = tx.Exec(`INSERT INTO models(id,provider_id,name,enabled,source,input_price,output_price,cache_read_price,cache_write_price,context_window,created_at)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+			id, m.ProviderID, m.Name, m.Enabled, m.Source, m.InputPrice, m.OutputPrice, m.CacheReadPrice, m.CacheWritePrice, m.ContextWindow, created)
+		return err
 	})
-	return created, err
+	if err == nil {
+		m.ID, m.CreatedAt = id, created
+	}
+	return err
 }
 
 // UpdateModel replaces the catalog entry, including both optional cache prices.
@@ -533,9 +516,18 @@ func (s *Store) UpdateModelWithCachePrices(m *Model, setRead, setWrite bool) err
 	err := s.db.QueryRow(`UPDATE models SET provider_id=?,name=?,enabled=?,input_price=?,output_price=?,context_window=?,
         cache_read_price=CASE WHEN ? THEN ? ELSE cache_read_price END,
         cache_write_price=CASE WHEN ? THEN ? ELSE cache_write_price END WHERE id=?
-        RETURNING cache_read_price,cache_write_price`,
+        RETURNING cache_read_price,cache_write_price,source`,
 		m.ProviderID, m.Name, m.Enabled, m.InputPrice, m.OutputPrice, m.ContextWindow,
-		setRead, m.CacheReadPrice, setWrite, m.CacheWritePrice, m.ID).Scan(&m.CacheReadPrice, &m.CacheWritePrice)
+		setRead, m.CacheReadPrice, setWrite, m.CacheWritePrice, m.ID).Scan(&m.CacheReadPrice, &m.CacheWritePrice, &m.Source)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	return err
+}
+
+// Change only the sync policy so an older price edit cannot undo a manual mark.
+func (s *Store) SetModelSource(id int64, source string) error {
+	err := s.db.QueryRow("UPDATE models SET source=? WHERE id=? RETURNING id", source, id).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}

@@ -35,7 +35,18 @@ func (s *Store) Close() error { return s.db.Close() }
 
 // Released databases up through v1.0.3 have user_version 0. Append new
 // migrations here in order. Each index + 1 is the resulting schema version.
-var migrations = []func(*sql.Tx) error{migrateLegacySchema, migrateUsageCacheTokens, migrateProxyAutoDelete}
+var migrations = []func(*sql.Tx) error{migrateLegacySchema, migrateUsageCacheTokens, migrateProxyAutoDelete, migrateModelIDs}
+
+func migrateModelIDs(tx *sql.Tx) error {
+	// A removed model's ID can still be in usage buckets or an open editor.
+	// Index the child key so pruning a catalog doesn't scan every combo per deletion.
+	_, err := tx.Exec(`CREATE INDEX IF NOT EXISTS combo_steps_model_id ON combo_steps(model_id);
+		CREATE TABLE IF NOT EXISTS model_sequence (id INTEGER PRIMARY KEY CHECK(id=1), last_id INTEGER NOT NULL);
+		INSERT INTO model_sequence VALUES(1, (SELECT MAX(id) FROM (
+			SELECT 0 id UNION ALL SELECT MAX(id) FROM models UNION ALL SELECT MAX(model_id) FROM usage_minutes)))
+		ON CONFLICT(id) DO UPDATE SET last_id=MAX(last_id,excluded.last_id)`)
+	return err
+}
 
 func migrateProxyAutoDelete(tx *sql.Tx) error {
 	has, err := tableHasColumn(tx, "providers", "proxy_pool_blocked")
