@@ -29,7 +29,7 @@ func TestModelSyncRollsBackDeletesAndStepsOnInsertFailure(t *testing.T) {
 		WHEN NEW.name='new' BEGIN SELECT RAISE(ABORT,'forced failure'); END`); err != nil {
 		t.Fatal(err)
 	}
-	if result, err := s.SyncProviderModels(p.ID, []string{"a", "new"}, false); err == nil || result != (ModelSyncResult{}) {
+	if result, err := s.SyncProviderModels(p.ID, map[string]ModelMetadata{"a": {}, "new": {}}, false); err == nil || result != (ModelSyncResult{}) {
 		t.Fatalf("expected failed transaction, got %+v, %v", result, err)
 	}
 	ms, err := s.ListModels()
@@ -71,7 +71,7 @@ func TestModelIDsAfterUpgradeAndPruning(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	res, err := s.SyncProviderModels(1, []string{"existing", "new-1", "new-2"}, false)
+	res, err := s.SyncProviderModels(1, map[string]ModelMetadata{"existing": {}, "new-1": {}, "new-2": {}}, false)
 	if err != nil || res.Created != 2 {
 		t.Fatalf("first sync: %+v, %v", res, err)
 	}
@@ -79,7 +79,7 @@ func TestModelIDsAfterUpgradeAndPruning(t *testing.T) {
 	if err != nil || len(ms) != 3 || ms[0].ID != 7 || ms[1].ID <= 99 || ms[2].ID <= 99 {
 		t.Fatalf("IDs after upgrade: %+v, %v", ms, err)
 	}
-	if _, err := s.SyncProviderModels(1, []string{"existing"}, false); err != nil {
+	if _, err := s.SyncProviderModels(1, map[string]ModelMetadata{"existing": {}}, false); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Close(); err != nil {
@@ -94,4 +94,106 @@ func TestModelIDsAfterUpgradeAndPruning(t *testing.T) {
 	if err := reopened.CreateModel(&manual); err != nil || manual.ID <= max(ms[1].ID, ms[2].ID) {
 		t.Fatalf("model ID reused after restart: %d, %v", manual.ID, err)
 	}
+}
+
+func TestUpgradeAndSyncPreserveExistingContext(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v4.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := Store{db: db}
+	for _, migration := range migrations[:4] {
+		if err := legacy.tx(migration); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err = db.Exec(`PRAGMA user_version=4;
+		INSERT INTO providers(id,name,base_url,created_at) VALUES(1,'p','https://example.invalid',0);
+		INSERT INTO models(id,provider_id,name,source,context_window,created_at) VALUES(1,1,'old','fetched',65536,0);
+		UPDATE model_sequence SET last_id=1;`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	report := ModelLimits{ContextWindow: 1048576, MaxOutputTokens: 128000}
+	result, err := st.SyncProviderModels(1, map[string]ModelMetadata{"old": {ProviderLimits: report}}, false)
+	if err != nil || result.Updated != 1 || result.Created != 0 {
+		t.Fatalf("sync: %+v, %v", result, err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	models, err := st.ListModels()
+	if err != nil || len(models) != 1 || models[0].ProviderLimits != report || models[0].ContextWindow != 65536 || models[0].Limits() != (ModelLimits{ContextWindow: 65536, MaxOutputTokens: 65536}) {
+		t.Fatalf("migrated model: %+v, %v", models, err)
+	}
+	if err := st.SetModelLimits(1, ModelLimits{}); err != nil {
+		t.Fatal(err)
+	}
+	models, err = st.ListModels()
+	if err != nil || len(models) != 1 || models[0].Limits() != report {
+		t.Fatalf("cleared overrides: %+v, %v", models, err)
+	}
+}
+
+func TestReportedLimitsBelongToModelAndDeployment(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "gateway.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	p := Provider{Name: "p", Protocol: "openai", BaseURL: "https://example.invalid", Enabled: true}
+	if err := st.CreateProvider(&p); err != nil {
+		t.Fatal(err)
+	}
+	report := ModelLimits{ContextWindow: 128000, MaxOutputTokens: 8192}
+	m := Model{ProviderID: p.ID, Name: "m", Enabled: true, MaxOutputTokens: 2048}
+	if err := st.CreateModel(&m); err != nil {
+		t.Fatal(err)
+	}
+	syncReport := func() {
+		t.Helper()
+		if _, err := st.SyncProviderModels(p.ID, map[string]ModelMetadata{"m": {ProviderLimits: report, TextInput: true, ImageInput: true}}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(want ModelLimits) {
+		t.Helper()
+		ms, err := st.ListModels()
+		if err != nil || len(ms) != 1 || ms[0].ProviderLimits != want || ms[0].MaxOutputTokens != 2048 ||
+			ms[0].ImageInput != (want == report) || ms[0].TextInput != (want == report) {
+			t.Fatalf("provider limits: want %+v, models %+v, err %v", want, ms, err)
+		}
+	}
+	syncReport()
+	p.Name = "renamed"
+	if err := st.UpdateProvider(&p); err != nil {
+		t.Fatal(err)
+	}
+	check(report)
+	p.BaseURL = "https://replacement.invalid"
+	if err := st.UpdateProvider(&p); err != nil {
+		t.Fatal(err)
+	}
+	check(ModelLimits{})
+	syncReport()
+	check(report)
+	m.Name = "replacement"
+	if err := st.UpdateModel(&m); err != nil {
+		t.Fatal(err)
+	}
+	check(ModelLimits{})
 }

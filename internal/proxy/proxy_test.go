@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -891,5 +892,122 @@ func TestEmbeddingsGatesAndFatalDelivery(t *testing.T) {
 	}
 	if !strings.Contains(body, "embeddings require an openai-protocol upstream") {
 		t.Fatalf("unexpected error body: %s", body)
+	}
+}
+
+func TestModelsAdvertiseResolvedComboLimits(t *testing.T) {
+	h := newHarness(t)
+	p := h.addProvider("stub", "https://example.invalid", "openai", "k")
+	step := func(name string, context, output int, enabled bool) store.ComboStep {
+		t.Helper()
+		m := &store.Model{ProviderID: p.ID, Name: name, Enabled: enabled, ContextWindow: context, MaxOutputTokens: output}
+		if err := h.st.CreateModel(m); err != nil {
+			t.Fatal(err)
+		}
+		return store.ComboStep{ProviderID: p.ID, ModelID: m.ID}
+	}
+	large := step("private-large", 1048576, 8192, true)
+	small := step("private-small", 128000, 32000, true)
+	small.Tier = 2
+	unknown := step("private-unknown", 0, 4096, true)
+	disabled := step("private-paused", 0, 0, false)
+	h.addCombo("fallback", "a", "failover", large, small, disabled)
+	h.addCombo("shadowed", "a", "failover", unknown)
+	h.addCombo("random", "b", "random", unknown, large)
+	h.addCombo("partial", "c", "round_robin", large, step("context-only", 65536, 0, true))
+	pinned := h.addCombo("pinned", "*", "weighted", large)
+	key := h.addEndpoint("client", 0, 0, 0)
+	if err := h.st.UpdateEndpointKey(&store.EndpointKey{ID: h.epID, Name: "client", Enabled: true, DefaultComboID: pinned.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.rebuild(); err != nil {
+		t.Fatal(err)
+	}
+	gs := h.serve()
+	type limits struct {
+		ID      string `json:"id"`
+		Context int    `json:"context_length"`
+		Output  int    `json:"max_completion_tokens"`
+	}
+	for _, tc := range []struct {
+		key  string
+		want []limits
+	}{
+		{"", []limits{{"a", 128000, 8192}, {"b", 0, 4096}, {"c", 65536, 0}}},
+		{key, []limits{{"a", 1048576, 8192}, {"b", 1048576, 8192}, {"c", 1048576, 8192}}},
+	} {
+		req, _ := http.NewRequest(http.MethodGet, gs.URL+"/v1/models", nil)
+		if tc.key != "" {
+			req.Header.Set("Authorization", "Bearer "+tc.key)
+		}
+		resp, err := h.client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		var result struct{ Data []limits }
+		if err != nil || json.Unmarshal(b, &result) != nil || !slices.Equal(result.Data, tc.want) ||
+			strings.Contains(string(b), "private-") || strings.Contains(string(b), `"context_length":0`) || strings.Contains(string(b), `"max_completion_tokens":0`) {
+			t.Fatalf("public model limits: got %s, want %+v", b, tc.want)
+		}
+	}
+}
+
+func TestDiscoveryHonorsClientAllowlist(t *testing.T) {
+	h := newHarness(t)
+	p := h.addProvider("p", "https://example.invalid", "openai", "k")
+	m := h.addModel("internal", p.ID)
+	step := store.ComboStep{ProviderID: p.ID, ModelID: m.ID}
+	h.addCombo("exact", "model", "failover", step)
+	h.addCombo("other", "other", "failover", step)
+	h.addCombo("pattern", "chat-*", "failover", step)
+	key := h.addEndpoint("restricted", 0, 0, 0)
+	if err := h.st.UpdateEndpointKey(&store.EndpointKey{ID: h.epID, Name: "restricted", Enabled: true, AllowedModels: []string{"model", "chat-small", "unroutable"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.rebuild(); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("GET", "/v1/models", nil)
+	req.Header.Set("X-Api-Key", key)
+	rec := httptest.NewRecorder()
+	h.gw.handleModels(rec, req)
+	var got struct{ Data []struct{ ID string } }
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || len(got.Data) != 2 || got.Data[0].ID != "chat-small" || got.Data[1].ID != "model" {
+		t.Fatalf("unexpected discovery: %s", rec.Body)
+	}
+}
+
+func TestUpstreamBackoff(t *testing.T) {
+	for _, status := range []int{429, 529} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			h := newHarness(t)
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Retry-After", "17")
+				w.WriteHeader(status)
+				fmt.Fprint(w, `{"error":{"message":"please wait"}}`)
+			}))
+			defer up.Close()
+			p := h.addProvider("p", up.URL, "openai", "k")
+			m := h.addModel("u", p.ID)
+			h.addCombo("c", "model", "failover", store.ComboStep{ProviderID: p.ID, ModelID: m.ID})
+			key := h.addEndpoint("e", 0, 0, 0)
+			gs := h.serve()
+			statuses := []int{503}
+			if status == 429 {
+				// A request during cooldown makes no upstream attempt.
+				statuses = []int{429, 503}
+			}
+			for _, want := range statuses {
+				resp, body := h.post(gs, "/v1/chat/completions", key, `{"model":"model","messages":[]}`)
+				if resp.StatusCode != want || resp.Header.Get("Retry-After") != "17" {
+					t.Fatalf("status %d, retry %q: %s", resp.StatusCode, resp.Header.Get("Retry-After"), body)
+				}
+			}
+			if calls, _, last, _ := h.mgr.Load().Providers[p.ID].Keys[0].Health.CallStats(); calls != 1 || last != int64(status) {
+				t.Fatalf("unexpected upstream calls=%d, last=%d", calls, last)
+			}
+		})
 	}
 }

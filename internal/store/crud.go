@@ -448,7 +448,8 @@ func (s *Store) DeleteProxiesByIDs(ids []int64) ([]int64, error) {
 
 // ---- models (provider catalog) ----
 
-const modelColumns = `id,provider_id,name,enabled,source,input_price,output_price,cache_read_price,cache_write_price,context_window,created_at`
+const modelColumns = `id,provider_id,name,enabled,source,input_price,output_price,cache_read_price,cache_write_price,
+	context_window,max_output_tokens,provider_context_window,provider_max_output_tokens,text_input,image_input,created_at`
 
 func (s *Store) ListModels() ([]Model, error) {
 	return s.listModels(" ORDER BY provider_id,name")
@@ -467,7 +468,9 @@ func (s *Store) listModels(filter string, args ...any) ([]Model, error) {
 	out := []Model{}
 	for rows.Next() {
 		var m Model
-		if err := rows.Scan(&m.ID, &m.ProviderID, &m.Name, &m.Enabled, &m.Source, &m.InputPrice, &m.OutputPrice, &m.CacheReadPrice, &m.CacheWritePrice, &m.ContextWindow, &m.CreatedAt); err != nil {
+		if err := rows.Scan(&m.ID, &m.ProviderID, &m.Name, &m.Enabled, &m.Source,
+			&m.InputPrice, &m.OutputPrice, &m.CacheReadPrice, &m.CacheWritePrice, &m.ContextWindow, &m.MaxOutputTokens,
+			&m.ProviderLimits.ContextWindow, &m.ProviderLimits.MaxOutputTokens, &m.TextInput, &m.ImageInput, &m.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, m)
@@ -494,9 +497,10 @@ func (s *Store) CreateModel(m *Model) error {
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec(`INSERT INTO models(id,provider_id,name,enabled,source,input_price,output_price,cache_read_price,cache_write_price,context_window,created_at)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-			id, m.ProviderID, m.Name, m.Enabled, m.Source, m.InputPrice, m.OutputPrice, m.CacheReadPrice, m.CacheWritePrice, m.ContextWindow, created)
+		_, err = tx.Exec(`INSERT INTO models(id,provider_id,name,enabled,source,input_price,output_price,cache_read_price,cache_write_price,context_window,max_output_tokens,created_at)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+			id, m.ProviderID, m.Name, m.Enabled, m.Source, m.InputPrice, m.OutputPrice,
+			m.CacheReadPrice, m.CacheWritePrice, m.ContextWindow, m.MaxOutputTokens, created)
 		return err
 	})
 	if err == nil {
@@ -507,18 +511,43 @@ func (s *Store) CreateModel(m *Model) error {
 
 // UpdateModel replaces the catalog entry, including both optional cache prices.
 func (s *Store) UpdateModel(m *Model) error {
-	return s.UpdateModelWithCachePrices(m, true, true)
+	return s.UpdateModelFields(m, ModelFields{CacheRead: true, CacheWrite: true, Context: true, Output: true})
 }
 
-// Older admin clients omit the cache fields. Preserve those columns atomically
-// while allowing an explicit null to restore the input rate.
-func (s *Store) UpdateModelWithCachePrices(m *Model, setRead, setWrite bool) error {
-	err := s.db.QueryRow(`UPDATE models SET provider_id=?,name=?,enabled=?,input_price=?,output_price=?,context_window=?,
-        cache_read_price=CASE WHEN ? THEN ? ELSE cache_read_price END,
-        cache_write_price=CASE WHEN ? THEN ? ELSE cache_write_price END WHERE id=?
-        RETURNING cache_read_price,cache_write_price,source`,
-		m.ProviderID, m.Name, m.Enabled, m.InputPrice, m.OutputPrice, m.ContextWindow,
-		setRead, m.CacheReadPrice, setWrite, m.CacheWritePrice, m.ID).Scan(&m.CacheReadPrice, &m.CacheWritePrice, &m.Source)
+// Omitted fields from older admin clients must keep their current values.
+type ModelFields struct {
+	CacheRead, CacheWrite, Context, Output bool
+}
+
+func (s *Store) UpdateModelFields(m *Model, set ModelFields) error {
+	err := s.db.QueryRow(`UPDATE models SET
+		text_input=CASE WHEN provider_id=?1 AND name=?2 THEN text_input ELSE 0 END,
+		image_input=CASE WHEN provider_id=?1 AND name=?2 THEN image_input ELSE 0 END,
+		provider_context_window=CASE WHEN provider_id=?1 AND name=?2 THEN provider_context_window ELSE 0 END,
+		provider_max_output_tokens=CASE WHEN provider_id=?1 AND name=?2 THEN provider_max_output_tokens ELSE 0 END,
+		provider_id=?1,name=?2,enabled=?,input_price=?,output_price=?,
+		context_window=CASE WHEN ? THEN ? ELSE context_window END,
+		max_output_tokens=CASE WHEN ? THEN ? ELSE max_output_tokens END,
+		cache_read_price=CASE WHEN ? THEN ? ELSE cache_read_price END,
+		cache_write_price=CASE WHEN ? THEN ? ELSE cache_write_price END WHERE id=?
+		RETURNING cache_read_price,cache_write_price,source,context_window,max_output_tokens,
+		provider_context_window,provider_max_output_tokens,text_input,image_input`,
+		m.ProviderID, m.Name, m.Enabled, m.InputPrice, m.OutputPrice,
+		set.Context, m.ContextWindow, set.Output, m.MaxOutputTokens,
+		set.CacheRead, m.CacheReadPrice, set.CacheWrite, m.CacheWritePrice, m.ID,
+	).Scan(&m.CacheReadPrice, &m.CacheWritePrice, &m.Source, &m.ContextWindow, &m.MaxOutputTokens,
+		&m.ProviderLimits.ContextWindow, &m.ProviderLimits.MaxOutputTokens, &m.TextInput, &m.ImageInput)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	return err
+}
+
+// SetModelLimits only changes overrides, so an open limits editor cannot
+// overwrite a concurrent price edit or restore stale provider metadata.
+func (s *Store) SetModelLimits(id int64, limits ModelLimits) error {
+	err := s.db.QueryRow(`UPDATE models SET context_window=?, max_output_tokens=? WHERE id=? RETURNING id`,
+		limits.ContextWindow, limits.MaxOutputTokens, id).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}

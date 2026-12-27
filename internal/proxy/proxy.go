@@ -266,7 +266,11 @@ func (g *Gateway) handleChat(clientProto string) http.HandlerFunc {
 		if !res.OK && !ri.committed {
 			ep.QuotaUsed.Add(-ri.reserved)
 			status := res.Status
-			if exhausted && status != 429 && status != 504 && status != 503 {
+			if status == 529 {
+				// Some providers (including FPT) signal temporary overload
+				// with 529. Keep the provider status in the attempt log.
+				status = http.StatusServiceUnavailable
+			} else if exhausted && status != 429 && status != 504 && status != 503 {
 				status = 502
 			}
 			if status < 400 || status > 599 {

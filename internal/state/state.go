@@ -103,7 +103,8 @@ type Model struct {
 	InputPrice                      float64 // per 1M tokens
 	OutputPrice                     float64
 	CacheReadPrice, CacheWritePrice *float64
-	ContextWindow                   int
+	ContextWindow, MaxOutputTokens  int
+	store.ModelMetadata             // raw report, for detecting an unpublished sync
 }
 
 // Step is one combo candidate: a provider, one of its models, and a key
@@ -215,15 +216,17 @@ func pickWeighted(prefix []int64, target int64) int {
 }
 
 type Combo struct {
-	ID          int64
-	Name        string
-	Serves      string
-	Strategy    string
-	MaxAttempts int
-	TimeoutMS   int
-	StickyTTL   int
-	Steps       []*Step       // sorted by position
-	Cursor      atomic.Uint64 // round_robin cursor
+	ID              int64
+	Name            string
+	Serves          string
+	Strategy        string
+	MaxAttempts     int
+	TimeoutMS       int
+	StickyTTL       int
+	Limits          store.ModelLimits // safe across all enabled steps
+	InputModalities []string
+	Steps           []*Step       // sorted by position
+	Cursor          atomic.Uint64 // round_robin cursor
 }
 
 // ServesGlob reports whether the combo's serves pattern matches the
@@ -575,12 +578,13 @@ func (m *Manager) Build(st *store.Store, decrypt func([]byte) (string, error)) e
 
 	// models (provider catalog)
 	for _, mr := range models {
+		limits := mr.Limits()
 		snap.Models[mr.ID] = &Model{
 			ID: mr.ID, Name: mr.Name,
 			ProviderID: mr.ProviderID, Provider: snap.Providers[mr.ProviderID],
 			Enabled: mr.Enabled, InputPrice: mr.InputPrice, OutputPrice: mr.OutputPrice,
 			CacheReadPrice: mr.CacheReadPrice, CacheWritePrice: mr.CacheWritePrice,
-			ContextWindow: mr.ContextWindow,
+			ContextWindow: limits.ContextWindow, MaxOutputTokens: limits.MaxOutputTokens, ModelMetadata: mr.ModelMetadata,
 		}
 	}
 
@@ -638,6 +642,23 @@ func (m *Manager) Build(st *store.Store, decrypt func([]byte) (string, error)) e
 		}
 		if len(cs.Steps) == 0 {
 			continue // nothing routable
+		}
+		// A failover can reach any enabled step. Zero (unknown) on even
+		// one step suppresses just that advertised field for the combo.
+		first := cs.Steps[0].Model
+		textInput, imageInput := first.TextInput, first.ImageInput
+		cs.Limits = store.ModelLimits{ContextWindow: first.ContextWindow, MaxOutputTokens: first.MaxOutputTokens}
+		for _, step := range cs.Steps[1:] {
+			cs.Limits.ContextWindow = min(cs.Limits.ContextWindow, step.Model.ContextWindow)
+			cs.Limits.MaxOutputTokens = min(cs.Limits.MaxOutputTokens, step.Model.MaxOutputTokens)
+			textInput = textInput && step.Model.TextInput
+			imageInput = imageInput && step.Model.ImageInput
+		}
+		if textInput {
+			cs.InputModalities = append(cs.InputModalities, "text")
+		}
+		if imageInput {
+			cs.InputModalities = append(cs.InputModalities, "image")
 		}
 		snap.Combos[cs.ID] = cs
 		if strings.Contains(cs.Serves, "*") {

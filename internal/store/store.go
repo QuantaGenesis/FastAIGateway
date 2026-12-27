@@ -35,7 +35,55 @@ func (s *Store) Close() error { return s.db.Close() }
 
 // Released databases up through v1.0.3 have user_version 0. Append new
 // migrations here in order. Each index + 1 is the resulting schema version.
-var migrations = []func(*sql.Tx) error{migrateLegacySchema, migrateUsageCacheTokens, migrateProxyAutoDelete, migrateModelIDs}
+var migrations = []func(*sql.Tx) error{migrateLegacySchema, migrateUsageCacheTokens, migrateProxyAutoDelete, migrateModelIDs, migrateModelLimits, migrateModelInputs}
+
+func migrateModelInputs(tx *sql.Tx) error {
+	for _, column := range []string{"text_input", "image_input"} {
+		has, err := tableHasColumn(tx, "models", column)
+		if err != nil {
+			return err
+		}
+		if !has {
+			if _, err := tx.Exec("ALTER TABLE models ADD COLUMN " + column + " INTEGER NOT NULL DEFAULT 0"); err != nil {
+				return err
+			}
+		}
+	}
+	_, err := tx.Exec(`DROP TRIGGER IF EXISTS reset_provider_limits;
+		CREATE TRIGGER IF NOT EXISTS reset_provider_metadata
+		AFTER UPDATE OF base_url, protocol ON providers
+		WHEN OLD.base_url <> NEW.base_url OR OLD.protocol <> NEW.protocol
+		BEGIN
+			UPDATE models SET provider_context_window=0, provider_max_output_tokens=0,
+				text_input=0, image_input=0 WHERE provider_id=NEW.id;
+		END`)
+	return err
+}
+
+func migrateModelLimits(tx *sql.Tx) error {
+	// Existing context_window values were set by admins. Keep them as
+	// overrides and store the provider's latest report independently.
+	for _, column := range []string{"max_output_tokens", "provider_context_window", "provider_max_output_tokens"} {
+		has, err := tableHasColumn(tx, "models", column)
+		if err != nil {
+			return err
+		}
+		if !has {
+			if _, err := tx.Exec("ALTER TABLE models ADD COLUMN " + column + " INTEGER NOT NULL DEFAULT 0"); err != nil {
+				return err
+			}
+		}
+	}
+	// A replacement deployment can serve the same model IDs at different limits.
+	_, err := tx.Exec(`CREATE TRIGGER IF NOT EXISTS reset_provider_limits
+		AFTER UPDATE OF base_url, protocol ON providers
+		WHEN OLD.base_url <> NEW.base_url OR OLD.protocol <> NEW.protocol
+		BEGIN
+			UPDATE models SET provider_context_window=0, provider_max_output_tokens=0
+			WHERE provider_id=NEW.id;
+		END`)
+	return err
+}
 
 func migrateModelIDs(tx *sql.Tx) error {
 	// A removed model's ID can still be in usage buckets or an open editor.
@@ -566,8 +614,39 @@ type Model struct {
 	OutputPrice     float64  `json:"output_price"`
 	CacheReadPrice  *float64 `json:"cache_read_price"`
 	CacheWritePrice *float64 `json:"cache_write_price"`
-	ContextWindow   int      `json:"context_window"`
-	CreatedAt       int64    `json:"created_at"`
+	// Zero follows the provider independently for each limit.
+	ContextWindow   int `json:"context_window"`
+	MaxOutputTokens int `json:"max_output_tokens"`
+	ModelMetadata
+	CreatedAt int64 `json:"created_at"`
+}
+
+// ModelMetadata holds only information reported by a provider. A missing
+// modality is not evidence that a combo can accept that type of input.
+type ModelMetadata struct {
+	ProviderLimits ModelLimits `json:"provider_limits"`
+	TextInput      bool        `json:"text_input"`
+	ImageInput     bool        `json:"image_input"`
+}
+
+// ModelLimits uses zero for an unknown limit. It is never a default token cap.
+type ModelLimits struct {
+	ContextWindow   int `json:"context_window"`
+	MaxOutputTokens int `json:"max_output_tokens"`
+}
+
+func (m Model) Limits() ModelLimits {
+	limits := m.ProviderLimits
+	if m.ContextWindow > 0 {
+		limits.ContextWindow = m.ContextWindow
+	}
+	if m.MaxOutputTokens > 0 {
+		limits.MaxOutputTokens = m.MaxOutputTokens
+	}
+	if limits.ContextWindow > 0 {
+		limits.MaxOutputTokens = min(limits.MaxOutputTokens, limits.ContextWindow)
+	}
+	return limits
 }
 
 type Combo struct {

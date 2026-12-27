@@ -152,6 +152,7 @@ func (a *Admin) Register(mux *http.ServeMux) {
 	auth("PUT /admin/api/providers/{id}/keys/{kid}", a.handleUpdateKey)
 	auth("DELETE /admin/api/providers/{id}/keys/{kid}", a.handleDeleteKey)
 	auth("POST /admin/api/providers/{id}/models/fetch", a.handleFetchModels)
+	auth("POST /admin/api/providers/{id}/models/refresh", a.handleRefreshModels)
 	auth("GET /admin/api/proxies", a.handleListProxies)
 	auth("GET /admin/api/proxies/auto-delete", a.handleGetProxyAutoDelete)
 	auth("PUT /admin/api/proxies/auto-delete", a.handleSetProxyAutoDelete)
@@ -166,6 +167,7 @@ func (a *Admin) Register(mux *http.ServeMux) {
 	auth("POST /admin/api/models", a.handleCreateModel)
 	auth("PUT /admin/api/models/{id}", a.handleUpdateModel)
 	auth("PUT /admin/api/models/{id}/source", a.handleSetModelSource)
+	auth("PUT /admin/api/models/{id}/limits", a.handleSetModelLimits)
 	auth("DELETE /admin/api/models/{id}", a.handleDeleteModel)
 	auth("GET /admin/api/providers/{id}/models", a.handleListProviderModels)
 	auth("GET /admin/api/combos", a.handleListCombos)
@@ -1151,6 +1153,10 @@ func (a *Admin) handleCreateModel(w http.ResponseWriter, r *http.Request) {
 	}
 	m.Enabled = true
 	m.Source = "manual"
+	m.ModelMetadata = store.ModelMetadata{}
+	if !validLimits(w, m.ContextWindow, m.MaxOutputTokens) {
+		return
+	}
 	if err := a.St.CreateModel(&m); err != nil {
 		errJSON(w, err)
 		return
@@ -1176,6 +1182,8 @@ func (a *Admin) handleUpdateModel(w http.ResponseWriter, r *http.Request) {
 		store.Model
 		CacheRead  json.RawMessage `json:"cache_read_price"`
 		CacheWrite json.RawMessage `json:"cache_write_price"`
+		Context    *int            `json:"context_window"`
+		Output     *int            `json:"max_output_tokens"`
 	}
 	if !jsonBody(w, r, &update) {
 		return
@@ -1186,7 +1194,18 @@ func (a *Admin) handleUpdateModel(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "cache prices must be nonnegative numbers or null"})
 		return
 	}
-	if err := a.St.UpdateModelWithCachePrices(m, update.CacheRead != nil, update.CacheWrite != nil); err != nil {
+	if update.Context != nil {
+		m.ContextWindow = *update.Context
+	}
+	if update.Output != nil {
+		m.MaxOutputTokens = *update.Output
+	}
+	if !validLimits(w, m.ContextWindow, m.MaxOutputTokens) {
+		return
+	}
+	fields := store.ModelFields{CacheRead: update.CacheRead != nil, CacheWrite: update.CacheWrite != nil,
+		Context: update.Context != nil, Output: update.Output != nil}
+	if err := a.St.UpdateModelFields(m, fields); err != nil {
 		errJSON(w, err)
 		return
 	}
@@ -1240,13 +1259,62 @@ func (a *Admin) handleDeleteModel(w http.ResponseWriter, r *http.Request) {
 
 // ---- combos ----
 
+type comboView struct {
+	store.Combo
+	Discovery *comboDiscovery `json:"discovery,omitempty"`
+}
+
+type comboDiscovery struct {
+	store.ModelLimits
+	InputModalities []string                `json:"input_modalities"`
+	Steps           map[int64]stepDiscovery `json:"steps"`
+	ShadowedBy      string                  `json:"shadowed_by,omitempty"`
+}
+
+type stepDiscovery struct {
+	store.ModelLimits
+	TextInput  bool `json:"text_input"`
+	ImageInput bool `json:"image_input"`
+}
+
 func (a *Admin) handleListCombos(w http.ResponseWriter, r *http.Request) {
 	cs, err := a.St.ListCombos()
 	if err != nil {
 		errJSON(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, cs)
+	if r.URL.Query().Get("discovery") != "true" {
+		writeJSON(w, http.StatusOK, cs)
+		return
+	}
+	// Report the exact limits used for /v1/models. Keep inactive steps
+	// editable, but exclude them from the discovery breakdown.
+	snap := a.Mgr.Load()
+	views := make([]comboView, len(cs))
+	for i, c := range cs {
+		views[i].Combo = c
+		if snap == nil || !c.Enabled {
+			continue
+		}
+		active := snap.Combos[c.ID]
+		if active == nil {
+			continue
+		}
+		d := &comboDiscovery{ModelLimits: active.Limits, InputModalities: active.InputModalities,
+			Steps: make(map[int64]stepDiscovery, len(active.Steps))}
+		if matches := snap.CombosByServes[c.Serves]; len(matches) > 0 && matches[0].ID != c.ID {
+			d.ShadowedBy = matches[0].Name
+		}
+		for _, step := range active.Steps {
+			m := step.Model
+			d.Steps[step.ID] = stepDiscovery{
+				ModelLimits: store.ModelLimits{ContextWindow: m.ContextWindow, MaxOutputTokens: m.MaxOutputTokens},
+				TextInput:   m.TextInput, ImageInput: m.ImageInput,
+			}
+		}
+		views[i].Discovery = d
+	}
+	writeJSON(w, http.StatusOK, views)
 }
 
 var strategies = map[string]bool{

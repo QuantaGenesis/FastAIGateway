@@ -1186,6 +1186,63 @@
         let models = await api.get(`/providers/${p.id}/models`);
         let filter = "";
 
+        const tokenFields = (m = {}) => {
+          const input = (label, value) => h("input", {
+            class: "input mono", type: "number", step: 1, min: 1, max: 2147483647,
+            value: value || "", placeholder: "Automatic", "aria-label": label,
+          });
+          const context = input("Context window", m.context_window);
+          const output = input("Max output tokens", m.max_output_tokens);
+          const hint = (n) => n ? `Provider reports ${n.toLocaleString()} tokens` : "No provider limit reported";
+          const form = h("div", { class: "grid2" },
+            FG.field("Context window", context, hint(m.provider_limits?.context_window)),
+            FG.field("Max output tokens", output, hint(m.provider_limits?.max_output_tokens)));
+          const read = () => {
+            if (!context.reportValidity() || !output.reportValidity()) return;
+            return { context_window: context.valueAsNumber || 0, max_output_tokens: output.valueAsNumber || 0 };
+          };
+          return { form, read };
+        };
+
+        const limitButton = (m) => {
+          const button = h("button", { class: "model-limits", type: "button",
+            "aria-label": "Edit token limits for " + m.name });
+          const show = () => {
+            const context = m.context_window || m.provider_limits.context_window;
+            let output = m.max_output_tokens || m.provider_limits.max_output_tokens;
+            if (context && output) output = Math.min(output, context);
+            const fmt = (n) => n ? n.toLocaleString() : "—";
+            const label = context || output ? `Context ${fmt(context)} · Output ${fmt(output)}` : "Set token limits";
+            button.replaceChildren(label, FG.icons.edit());
+            button.title = m.context_window || m.max_output_tokens ? "Edit token overrides" : "Edit token limits";
+          };
+          show();
+          button.addEventListener("click", () => {
+            const err = FG.formError();
+            const limits = tokenFields(m);
+            const save = h("button", { class: "btn primary", type: "button" }, "Save limits");
+            const modal = FG.modal("Token limits",
+              h("div", null,
+                h("div", { class: "mono", style: { marginBottom: "14px", overflowWrap: "anywhere" } }, m.name),
+                limits.form,
+                h("p", { class: "small muted" }, "Leave a field blank to follow the provider. Values you enter stay in effect after each fetch. Output is capped at the context window."), err),
+              [h("button", { class: "btn ghost", type: "button", onclick: () => modal.close() }, "Cancel"), save]);
+            save.addEventListener("click", async () => {
+              err.hide();
+              const body = limits.read();
+              if (!body) return;
+              FG.withSpinner(save, true, "Saving…");
+              try {
+                Object.assign(m, await api.put(`/models/${m.id}/limits`, body));
+                show();
+                modal.close();
+                FG.toast("Token limits saved for " + m.name, "success");
+              } catch (ex) { err.show(ex.message); FG.withSpinner(save, false); }
+            });
+          });
+          return button;
+        };
+
         const renderRows = () => {
           table.innerHTML = "";
           table.append(h("tr", null,
@@ -1215,11 +1272,10 @@
             const fields = [inPrice, outPrice, readPrice, writePrice];
             const savePrice = async () => {
               if (!fields.every((el) => el.reportValidity())) return;
-              const body = { ...m, input_price: inPrice.valueAsNumber || 0, output_price: outPrice.valueAsNumber || 0,
+              const body = { provider_id: m.provider_id, name: m.name, enabled: m.enabled,
+                input_price: inPrice.valueAsNumber || 0, output_price: outPrice.valueAsNumber || 0,
                 cache_read_price: readPrice.value === "" ? null : readPrice.valueAsNumber,
                 cache_write_price: writePrice.value === "" ? null : writePrice.valueAsNumber };
-              delete body.created_at;
-              delete body.source;
               try {
                 await api.put("/models/" + m.id, body);
                 Object.assign(m, body);
@@ -1261,7 +1317,9 @@
               }
             });
             table.append(h("tr", null,
-              h("td", { class: "mono", style: { fontWeight: "600" } }, m.name),
+              h("td", { class: "mono", style: { fontWeight: "600" } }, m.name,
+                m.image_input ? [" ", FG.badge("Image input", "info", false)] : null,
+                limitButton(m)),
               ...fields.map((el) => h("td", { class: "num" }, el)),
               source,
               h("td", { style: { textAlign: "right", whiteSpace: "nowrap" } },
@@ -1277,16 +1335,39 @@
           }
         };
 
+        const refreshBtn = h("button", {
+          class: "btn sm", type: "button",
+          title: "Update token limits and input types for matching models without adding or deleting models or combo steps.",
+          onclick: async () => {
+            fetchBtn.disabled = true;
+            FG.withSpinner(refreshBtn, true, "Refreshing…");
+            try {
+              const r = await api.post(`/providers/${p.id}/models/refresh`);
+              models = await api.get(`/providers/${p.id}/models`);
+              renderRows();
+              FG.toast(`${r.matched} matched · ${r.updated} updated · ${models.length - r.matched} missing upstream`, "success");
+            } catch (ex) {
+              FG.toast("Refresh failed: " + ex.message, "error");
+            } finally {
+              fetchBtn.disabled = false;
+              FG.withSpinner(refreshBtn, false);
+            }
+          },
+        }, FG.icons.refresh(), " Refresh metadata");
+
         const fetchModels = async (allowEmpty = false) => {
+          refreshBtn.disabled = true;
           FG.withSpinner(fetchBtn, true, "Fetching…");
           try {
             const r = await api.post(`/providers/${p.id}/models/fetch${allowEmpty ? "?allow_empty=true" : ""}`);
             const steps = r.removed_steps ? ` · ${r.removed_steps} combo step${r.removed_steps === 1 ? "" : "s"} removed` : "";
             const total = r.total + r.manual_kept;
             const kept = r.manual_kept ? ` · ${r.manual_kept} manual kept` : "";
-            FG.toast(`${total} model${total === 1 ? "" : "s"} · ${r.created} added · ${r.deleted} removed${kept}${steps}`, "success");
+            const updated = r.updated ? ` · metadata updated for ${r.updated}` : "";
+            FG.toast(`${total} model${total === 1 ? "" : "s"} · ${r.created} added · ${r.deleted} removed${updated}${kept}${steps}`, "success");
             await load();
           } catch (ex) {
+            refreshBtn.disabled = false;
             FG.withSpinner(fetchBtn, false);
             if (ex.status === 412 && !allowEmpty) {
               if (await FG.confirm("Empty model list",
@@ -1309,13 +1390,16 @@
         const addModal = () => {
           const err = FG.formError();
           const name = h("input", { class: "input mono", placeholder: "the model id this provider expects" });
+          const limits = tokenFields();
           const save = h("button", { class: "btn primary", type: "button" }, "Add model");
           save.addEventListener("click", async () => {
             err.hide();
             if (!name.value.trim()) { err.show("Model name is required."); return; }
+            const overrides = limits.read();
+            if (!overrides) return;
             FG.withSpinner(save, true, "Adding…");
             try {
-              await api.post("/models", { name: name.value.trim(), provider_id: p.id, enabled: true });
+              await api.post("/models", { name: name.value.trim(), provider_id: p.id, enabled: true, ...overrides });
               FG.toast("Model added", "success");
               modal.close();
               load();
@@ -1324,7 +1408,7 @@
           const modal = FG.modal("Add model — " + p.name,
             h("div", null,
               FG.field("Model name", name, "Enter the upstream model ID. Manual models stay in the catalog on every fetch."),
-              err),
+              limits.form, err),
             [h("button", { class: "btn ghost", type: "button", onclick: () => modal.close() }, "Cancel"), save]);
         };
         renderRows();
@@ -1341,6 +1425,7 @@
             h("h3", null, "Models", h("span", { class: "faint mono" }, " (" + models.length + ")")),
             h("div", { class: "side" },
               searchEl,
+              models.length ? refreshBtn : null,
               fetchBtn,
               h("button", { class: "btn sm", type: "button", onclick: addModal }, FG.icons.plus(), " Add model"))),
           h("div", { class: "table-panel" }, table));
@@ -1885,13 +1970,50 @@
 
       const load = async () => {
         [combos, models, providers] = await Promise.all([
-          api.get("/combos"), api.get("/models"), api.get("/providers")]);
+          api.get("/combos?discovery=true"), api.get("/models"), api.get("/providers")]);
         if (gen !== FG.renderGen) return;
         render();
       };
 
       const provName = (id) => { const p = (providers || []).find((x) => x.provider.id === id); return p ? p.provider.name : "#" + id; };
       const modelName = (id) => { const m = (models || []).find((x) => x.id === id); return m ? m.name : "#" + id; };
+
+      const discoveryDetails = (c) => {
+        if (!c.enabled || !c.steps?.length) return null;
+        const d = c.discovery;
+        if (!d) return h("p", { class: "small muted" }, "No active steps. Check provider and model status.");
+        const active = Object.values(d.steps);
+        const fmt = (n) => n ? n.toLocaleString() : "unknown";
+        const input = d.input_modalities?.join(" + ") || "unknown";
+        const note = d.shadowed_by ? ` · Default route is ${d.shadowed_by}`
+          : c.serves.includes("*") ? " · Wildcard route" : "";
+        const summary = `Context ${fmt(d.context_window)} · Output ${fmt(d.max_output_tokens)} · Input ${input}${note}`;
+        const limitColumn = (field) => {
+          const varies = d[field] && active.some((s) => s[field] > d[field]);
+          return (s) => h("td", { class: "num" },
+            !s[field] ? FG.badge("Unknown", "warning")
+              : varies && s[field] === d[field] ? FG.badge(fmt(s[field]) + " · lowest", "info")
+              : fmt(s[field]));
+        };
+        const context = limitColumn("context_window");
+        const output = limitColumn("max_output_tokens");
+        return h("details", { class: "combo-discovery" }, h("summary", null, summary),
+          h("p", { class: "small muted" },
+            "Clients routed to this combo see the lowest known limits and shared input types across active steps. " +
+            "An unknown limit on any step hides that field from /v1/models. Open a provider to refresh metadata or edit limits."),
+          h("div", { class: "table-panel" }, h("table", { class: "table" },
+            h("thead", null, h("tr", null, h("th", null, "Step"), h("th", null, "Provider / Model"),
+              h("th", { class: "num" }, "Context"), h("th", { class: "num" }, "Output"), h("th", null, "Input"))),
+            h("tbody", null, c.steps.map((st, i) => {
+              const s = d.steps[st.id];
+              return h("tr", null, h("td", null, i + 1, st.tier ? " · T" + st.tier : ""),
+                h("td", null, h("a", { href: "#/providers/" + st.provider_id }, provName(st.provider_id)),
+                  " / ", h("span", { class: "mono" }, modelName(st.model_id))),
+                s ? [context(s), output(s), h("td", null,
+                  [s.text_input && "text", s.image_input && "image"].filter(Boolean).join(" + ") || "Unknown")]
+                  : h("td", { colspan: "3", class: "muted" }, "Inactive · excluded"));
+            })))));
+      };
 
       const stepChips = (c) => {
         const out = [];
@@ -2219,7 +2341,8 @@
             class: "btn ghost sm", type: "button", onclick: async () => {
               toggle.disabled = true;
               try {
-                await api.put("/combos/" + c.id, { ...c, enabled: !c.enabled });
+                const { discovery, ...config } = c;
+                await api.put("/combos/" + c.id, { ...config, enabled: !c.enabled });
                 FG.toast(!c.enabled ? "Combo enabled" : "Combo disabled", "success");
                 load();
               } catch (ex) {
@@ -2247,6 +2370,7 @@
                     load();
                   },
                 }, FG.icons.trash()))),
+            discoveryDetails(c),
             h("div", { class: "combo-steps" }, stepChips(c))));
         }
       };

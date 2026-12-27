@@ -44,6 +44,28 @@ func mkSteps(providers ...*state.Provider) []*state.Step {
 	return ss
 }
 
+func TestRateLimitWait(t *testing.T) {
+	const now = 1000
+	steps := mkSteps(mkProvider(1, 2), mkProvider(3))
+	first, second := steps[0].Keys[0], steps[0].Keys[1]
+	fallback := steps[1].Keys[0]
+	first.Health.Apply(health.Outcome{Status: 429, RetryAfterMS: 7000}, now)
+	second.Health.Apply(health.Outcome{Status: 429, RetryAfterMS: 3000}, now)
+	check := func(pin, elapsed, want int64) {
+		t.Helper()
+		if got := rateLimitWait(steps, &ReqCtx{KeyPin: pin}, now+elapsed); got != want {
+			t.Fatalf("pin %d after %dms: got %dms, want %dms", pin, elapsed, got, want)
+		}
+	}
+	check(0, 0, 0) // fallback still available
+	check(1, 500, 6500)
+	fallback.Health.Apply(health.Outcome{Status: 401}, now)
+	check(0, 500, 0) // mixed reasons
+	fallback.Status = "disabled"
+	check(0, 500, 2500)
+	check(0, 3000, 0)
+}
+
 func TestFailoverStepEscalation(t *testing.T) {
 	s := mkSteps(mkProvider(1), mkProvider(2))
 	combo := &state.Combo{ID: 1, Strategy: "failover", MaxAttempts: 3, Steps: s}

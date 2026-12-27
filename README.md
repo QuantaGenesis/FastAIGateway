@@ -107,7 +107,8 @@ API key. If keys have different model access, use separate providers for them.
   They stay manual even if the provider lists the same ID later. Choose
   **Use provider list** to let future fetches remove the model again.
 - New IDs are added as enabled **Fetched** models. Existing IDs keep their
-  prices, context window, enabled state and combo steps.
+  prices, manual token limits, enabled state and combo steps. Each successful
+  fetch refreshes provider-reported limits even when the IDs stay the same.
 - Only missing **Fetched** models and their combo steps are deleted. A combo
   with no steps stays editable and stops serving requests. Add a step to
   route to a replacement model.
@@ -117,12 +118,83 @@ API key. If keys have different model access, use separate providers for them.
 
 The admin API uses `POST /admin/api/providers/{id}/models/fetch`. It returns
 `total` (unique upstream IDs), `manual_kept` (manual IDs absent upstream),
-`created`, `deleted` and `removed_steps`. The final catalog size is
+`created`, `matched` (existing IDs in the upstream list),
+`updated` (existing models whose reported metadata changed),
+`deleted` and `removed_steps`. The final catalog size is
 `total + manual_kept`. If an empty list would remove fetched models, the API
 returns HTTP 412. Retry with `?allow_empty=true` to fetch again and allow an
 empty result. To change a model's sync behavior, send
 `PUT /admin/api/models/{id}/source` with `{"source":"manual"}` or
 `{"source":"fetched"}`.
+
+### Context windows, output limits and image input
+
+After upgrading, open **Providers** and choose **Refresh metadata** for each
+provider used by your combo. This updates existing IDs that the provider
+still lists. It keeps all models, combo steps, prices and manual overrides
+intact, even if the upstream key has limited access. The equivalent request
+is `POST /admin/api/providers/{id}/models/refresh`. Its response includes
+`total`, `matched` and `updated`. Use **Fetch models** for a full catalog sync.
+
+Open **Combos** and expand the context line to see each step's contribution,
+including fallback tiers. Follow the provider link to fix an unknown limit.
+The admin API includes this breakdown with `GET /admin/api/combos?discovery=true`.
+In Oh My Pi, run `omp models refresh` and check the public name with
+`omp models find fpt-glm --json`, replacing `fpt-glm` with your alias.
+
+The line below each model ID shows its effective context window and maximum
+output in tokens. Click it to override either value. Clear a field and save
+to follow the provider again. Overrides survive syncs and upgrades, including
+context windows set in older versions. **Mark manual** controls whether a
+model stays in the catalog independently of its token limits.
+
+`GET /v1/models` publishes limits under each public name. For example, a
+single-step combo pointing to a model with a 1,048,576-token context and a
+128,000-token output limit returns an entry like this.
+
+```json
+{
+  "id": "fpt-glm",
+  "object": "model",
+  "owned_by": "fastgateway",
+  "context_length": 1048576,
+  "max_completion_tokens": 128000,
+  "input_modalities": ["text", "image"]
+}
+```
+
+The gateway uses the smallest context and output limits independently across
+all enabled steps of the resolved combo. If any step lacks a limit, the
+gateway omits that field. The advertised output never exceeds a known
+context window. Only input types reported by every step are advertised.
+These values guide client planning. Prompts and generation parameters pass
+through without truncation or adjustment for these limits.
+
+A client key pinned to a combo receives that combo's metadata. A key with
+an allowlist sees only its routable names, including concrete names served
+by a wildcard. Without a key, discovery lists public exact names.
+
+Discovery reads `context_length`, `context_window`, `max_model_len`,
+`max_context_length`, `metadata.context_window` and `top_provider.context_length`
+for context. When a provider supplies only split budgets, the gateway sums
+`limits.max_input_tokens` and `limits.max_output_tokens`. Output comes from
+`max_completion_tokens`, `max_output_tokens`, `limits.max_output_tokens` or
+`top_provider.max_completion_tokens`, with `max_tokens` as a fallback.
+Conflicting explicit limits use the smallest positive integer per field.
+The gateway takes the intersection of `input_modalities` at the top level,
+under `architecture` and under `metadata`, considering only valid arrays.
+It falls back to an `input` array when these fields are unavailable.
+
+For a matching ID, missing or invalid values become unknown after a
+successful refresh. Failed requests leave saved metadata intact.
+Changing the upstream model ID, provider, base URL or protocol clears the
+previous report. Refresh metadata again to discover the new limits.
+
+The admin API exposes the latest report in `provider_limits`. To change only
+the overrides, send both fields to `PUT /admin/api/models/{id}/limits`.
+For example, `{"context_window":0,"max_output_tokens":8192}` follows the
+provider's context window and overrides the maximum output. Use zero for
+both fields to reset both overrides.
 
 ### Test a combo in Playground
 
@@ -134,6 +206,12 @@ Raw stream previews are capped at 64 KiB each.
 **Max output tokens** starts at 4,096 in Playground. Clear it to use the
 provider default. If a provider rejects a non-streaming request because its
 default exceeds the output limit, set a smaller value or turn on **Stream**.
+
+If a provider returns HTTP 529 and failover cannot recover, the client
+receives HTTP 503. The attempt report keeps the original status. Honor the
+`Retry-After` header when present. If every eligible key is cooling down
+after HTTP 429, the gateway returns HTTP 503 with the number of seconds
+until the first key leaves cooldown.
 
 ### Logs and retention
 

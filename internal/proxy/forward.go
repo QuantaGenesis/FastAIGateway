@@ -6,10 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
+	"fastgateway/internal/crypto"
 	"fastgateway/internal/route"
 	"fastgateway/internal/state"
 	"fastgateway/internal/tokens"
@@ -356,13 +359,37 @@ func (g *Gateway) handleModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	type modelObj struct {
-		ID      string `json:"id"`
-		Object  string `json:"object"`
-		OwnedBy string `json:"owned_by"`
+		ID                  string   `json:"id"`
+		Object              string   `json:"object"`
+		OwnedBy             string   `json:"owned_by"`
+		ContextLength       int      `json:"context_length,omitempty"`
+		MaxCompletionTokens int      `json:"max_completion_tokens,omitempty"`
+		InputModalities     []string `json:"input_modalities,omitempty"`
 	}
-	data := make([]modelObj, 0, len(snap.ComboServes))
-	for _, name := range snap.ComboServes {
-		data = append(data, modelObj{ID: name, Object: "model", OwnedBy: "fastgateway"})
+	// Preserve public discovery, but report the route the caller will
+	// actually use when a client key pins a default combo.
+	names := snap.ComboServes
+	var pin int64
+	if key := extractKey(r); key != "" {
+		if ep := snap.KeyHash[crypto.HashKey(key)]; ep != nil && ep.Enabled {
+			pin = ep.DefaultComboID
+			if len(ep.AllowedModels) > 0 {
+				// An allowlist may include concrete names served by a wildcard.
+				names = slices.Sorted(maps.Keys(ep.AllowedModels))
+			}
+		}
+	}
+	w.Header().Set("Cache-Control", "private, no-cache")
+	w.Header().Set("Vary", "Authorization, X-Api-Key")
+	data := make([]modelObj, 0, len(names))
+	for _, name := range names {
+		combo := snap.ResolveCombo(pin, name)
+		if combo == nil || name == "" {
+			continue
+		}
+		data = append(data, modelObj{ID: name, Object: "model", OwnedBy: "fastgateway",
+			ContextLength: combo.Limits.ContextWindow, MaxCompletionTokens: combo.Limits.MaxOutputTokens,
+			InputModalities: combo.InputModalities})
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": data})

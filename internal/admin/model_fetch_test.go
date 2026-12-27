@@ -81,7 +81,7 @@ func TestFetchModelsReconcilesProvider(t *testing.T) {
 	doReq(t, mux, "POST", path, "", false, 401)
 	var newID int64
 	for i, want := range []store.ModelSyncResult{
-		{Total: 3, Created: 1, Deleted: 1, ManualKept: 1, RemovedSteps: 2}, {Total: 3, ManualKept: 1},
+		{Total: 3, Matched: 2, Created: 1, Deleted: 1, ManualKept: 1, RemovedSteps: 2}, {Total: 3, Matched: 3, ManualKept: 1},
 	} {
 		before := a.Mgr.Load()
 		res := doReq(t, mux, "POST", path, "", true, 200)
@@ -126,7 +126,7 @@ func TestManualMarkSurvivesListingAndPriceEdits(t *testing.T) {
 	a, mux, p := newModelFetchAdmin(t, "openai", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"data":[{"id":"standard"}]}`)
 	})
-	if _, err := a.St.SyncProviderModels(p.ID, []string{"promo"}, false); err != nil {
+	if _, err := a.St.SyncProviderModels(p.ID, map[string]store.ModelMetadata{"promo": {}}, false); err != nil {
 		t.Fatal(err)
 	}
 	models, err := a.St.ListProviderModels(p.ID)
@@ -148,7 +148,7 @@ func TestManualMarkSurvivesListingAndPriceEdits(t *testing.T) {
 		t.Fatal(err)
 	}
 	doReq(t, mux, "PUT", path, string(body), true, 200)
-	if result, err := a.St.SyncProviderModels(p.ID, []string{"promo", "standard"}, false); err != nil || result.Created != 1 || result.ManualKept != 0 {
+	if result, err := a.St.SyncProviderModels(p.ID, map[string]store.ModelMetadata{"promo": {}, "standard": {}}, false); err != nil || result.Created != 1 || result.ManualKept != 0 {
 		t.Fatalf("overlapping provider list: %+v, %v", result, err)
 	}
 	fetch := fmt.Sprintf("/providers/%d/models/fetch", p.ID)
@@ -186,14 +186,14 @@ func TestFetchModelsPublishesPreviouslyCommittedChanges(t *testing.T) {
 	a, mux, p := newModelFetchAdmin(t, "openai", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"data":[{"id":"new"}]}`)
 	})
-	if _, err := a.St.SyncProviderModels(p.ID, []string{"old"}, false); err != nil {
+	if _, err := a.St.SyncProviderModels(p.ID, map[string]store.ModelMetadata{"old": {}}, false); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.rebuild(); err != nil {
 		t.Fatal(err)
 	}
 	// Simulate a committed transaction followed by a failed snapshot rebuild.
-	if _, err := a.St.SyncProviderModels(p.ID, []string{"new"}, false); err != nil {
+	if _, err := a.St.SyncProviderModels(p.ID, map[string]store.ModelMetadata{"new": {}}, false); err != nil {
 		t.Fatal(err)
 	}
 	doReq(t, mux, "POST", fmt.Sprintf("/providers/%d/models/fetch", p.ID), "", true, 200)

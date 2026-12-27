@@ -17,6 +17,14 @@ import (
 )
 
 func (a *Admin) handleFetchModels(w http.ResponseWriter, r *http.Request) {
+	a.discoverModels(w, r, true)
+}
+
+func (a *Admin) handleRefreshModels(w http.ResponseWriter, r *http.Request) {
+	a.discoverModels(w, r, false)
+}
+
+func (a *Admin) discoverModels(w http.ResponseWriter, r *http.Request, syncIDs bool) {
 	pid, ok := pathID(r, "id")
 	if !ok {
 		http.Error(w, `{"error":"bad id"}`, http.StatusBadRequest)
@@ -54,7 +62,7 @@ func (a *Admin) handleFetchModels(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	names, err := fetchModelNames(ctx, p, key.Plaintext)
+	catalog, err := fetchModelCatalog(ctx, p, key.Plaintext)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
@@ -64,7 +72,12 @@ func (a *Admin) handleFetchModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result, err := a.St.SyncProviderModels(pid, names, r.URL.Query().Get("allow_empty") == "true")
+	var result store.ModelSyncResult
+	if syncIDs {
+		result, err = a.St.SyncProviderModels(pid, catalog, r.URL.Query().Get("allow_empty") == "true")
+	} else {
+		result, err = a.St.RefreshProviderMetadata(pid, catalog)
+	}
 	if errors.Is(err, store.ErrEmptyCatalog) {
 		writeJSON(w, http.StatusPreconditionFailed, map[string]string{"error": err.Error()})
 		return
@@ -75,7 +88,8 @@ func (a *Admin) handleFetchModels(w http.ResponseWriter, r *http.Request) {
 	}
 	// A previous sync can commit before a routing rebuild fails. A retry must
 	// still publish the catalog even if SQLite now has nothing left to change.
-	if result.Created > 0 || result.Deleted > 0 || !catalogPublished(a.Mgr.Load(), pid, names, result.Total+result.ManualKept) {
+	changed := result.Created > 0 || result.Deleted > 0 || result.Updated > 0
+	if changed || !catalogPublished(a.Mgr.Load(), pid, catalog, result, syncIDs) {
 		if err := a.rebuild(); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Models saved but routing failed to refresh. Fetch again to retry."})
 			return
@@ -87,22 +101,25 @@ func (a *Admin) handleFetchModels(w http.ResponseWriter, r *http.Request) {
 	}{true, result})
 }
 
-func catalogPublished(snap *state.Snapshot, pid int64, names []string, total int) bool {
-	current := make(map[string]bool, total)
+func catalogPublished(snap *state.Snapshot, pid int64, catalog map[string]store.ModelMetadata, result store.ModelSyncResult, syncIDs bool) bool {
+	count, matched := 0, 0
 	for _, m := range snap.Models {
-		if m.ProviderID == pid {
-			current[m.Name] = true
+		if m.ProviderID != pid {
+			continue
 		}
-	}
-	if len(current) != total {
-		return false
-	}
-	for _, name := range names {
-		if !current[name] {
+		count++
+		report, listed := catalog[m.Name]
+		if listed {
+			matched++
+		}
+		if (listed || syncIDs) && report != m.ModelMetadata {
 			return false
 		}
 	}
-	return true
+	if !syncIDs {
+		return matched == result.Matched
+	}
+	return count == result.Total+result.ManualKept && matched == result.Total
 }
 
 func sameModelSource(snap *state.Snapshot, p *state.Provider, key *state.Key) bool {
@@ -113,12 +130,10 @@ func sameModelSource(snap *state.Snapshot, p *state.Provider, key *state.Key) bo
 }
 
 type modelPage struct {
-	Data []struct {
-		ID string `json:"id"`
-	} `json:"data"`
-	HasMore bool   `json:"has_more"`
-	LastID  string `json:"last_id"`
-	Error   any    `json:"error"`
+	Data    []providerModel `json:"data"`
+	HasMore bool            `json:"has_more"`
+	LastID  string          `json:"last_id"`
+	Error   any             `json:"error"`
 
 	// Some compatible providers signal a partial list outside has_more.
 	Total         int    `json:"total"`
@@ -129,12 +144,12 @@ type modelPage struct {
 
 // Fetch every page with the same credentials before opening a write transaction.
 // Only the cursor is taken from upstream, never a new destination URL.
-func fetchModelNames(ctx context.Context, p *state.Provider, key string) ([]string, error) {
+func fetchModelCatalog(ctx context.Context, p *state.Provider, key string) (map[string]store.ModelMetadata, error) {
 	param := "after"
 	if p.Protocol == "anthropic" {
 		param = "after_id"
 	}
-	var names []string
+	catalog := make(map[string]store.ModelMetadata)
 	seen := make(map[string]bool)
 	cursor := ""
 	total := 0
@@ -158,19 +173,21 @@ func fetchModelNames(ctx context.Context, p *state.Provider, key string) ([]stri
 		if len(page.Data) == 0 && (page.HasMore || cursor != "") {
 			return nil, errors.New("unexpected empty page in upstream model list")
 		}
-		for _, model := range page.Data {
+		for i := range page.Data {
+			model := &page.Data[i]
 			name := strings.TrimSpace(model.ID)
 			if name == "" {
 				return nil, errors.New("upstream model list contains an empty ID")
 			}
-			names = append(names, name)
+			previous, duplicate := catalog[name]
+			catalog[name] = model.metadata(previous, duplicate)
 		}
 		total = max(total, page.Total)
 		if !page.HasMore {
-			if len(names) < total || page.Next != "" || page.NextCursor != "" || page.NextPageToken != "" {
+			if len(catalog) < total || page.Next != "" || page.NextCursor != "" || page.NextPageToken != "" {
 				return nil, errors.New("incomplete upstream model list")
 			}
-			return names, ctx.Err()
+			return catalog, ctx.Err()
 		}
 		cursor = page.LastID
 		if strings.TrimSpace(cursor) == "" || seen[cursor] {

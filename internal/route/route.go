@@ -431,7 +431,33 @@ func Run(combo *state.Combo, rctx *ReqCtx, sticky *StickyCache, exec Executor) (
 	if len(logs) > 0 {
 		return logs, lastRes, true
 	}
-	return logs, AttemptResult{OK: false, Status: 503, Err: "no available upstream"}, true
+	return logs, AttemptResult{Status: 503, Err: "no available upstream",
+		RetryAfterMS: rateLimitWait(plan, rctx, time.Now().UnixMilli())}, true
+}
+
+// Only report a rate limit when every candidate key is waiting on a 429.
+// A busy provider or an authentication failure has no such retry time.
+func rateLimitWait(plan []*state.Step, rctx *ReqCtx, now int64) int64 {
+	var earliest int64
+	for _, step := range plan {
+		if step.Provider.EgressUnavailable() {
+			continue
+		}
+		for _, key := range step.Keys {
+			if key.Status != "active" || !rctx.pinsTo(key.ID) {
+				continue
+			}
+			wait := key.Health.CooldownRemaining(now)
+			_, _, status, _ := key.Health.CallStats()
+			if wait == 0 || status != 429 {
+				return 0
+			}
+			if earliest == 0 || wait < earliest {
+				earliest = wait
+			}
+		}
+	}
+	return earliest
 }
 
 // nextStep picks the first step from the plan that has a usable key.
